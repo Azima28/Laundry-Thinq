@@ -366,14 +366,26 @@ class _AdminDashboardState extends State<AdminDashboard> {
         elevation: 0,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back_rounded, color: StyleConstants.textHeading),
-          tooltip: 'Kembali ke Dashboard Kasir',
-          onPressed: () => Navigator.pop(context),
+          tooltip: 'Kembali ke Dashboard Utama',
+          onPressed: () {
+            if (Navigator.canPop(context)) {
+              Navigator.pop(context);
+            } else {
+              Navigator.pushReplacementNamed(context, '/dashboard');
+            }
+          },
         ),
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(1),
           child: Container(color: StyleConstants.borderLight, height: 1),
         ),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.terminal_rounded, color: Color(0xFF0F172A)),
+            tooltip: 'Terminal Debug Real-Time',
+            style: IconButton.styleFrom(hoverColor: const Color(0xFFF1F5F9)),
+            onPressed: () => Navigator.pushNamed(context, '/debug_console'),
+          ),
           IconButton(
             icon: const Icon(Icons.settings_rounded, color: Color(0xFF64748B)),
             tooltip: 'Pengaturan',
@@ -413,19 +425,43 @@ class _AdminDashboardState extends State<AdminDashboard> {
                         ),
                         const SizedBox(height: 12),
                         _buildActionTile(
+                          title: 'Buka Dashboard Kasir',
+                          desc: 'Monitor mesin, input pesanan & kasir POS',
+                          icon: Icons.dashboard_rounded,
+                          color: const Color(0xFF059669),
+                          route: '/dashboard',
+                        ),
+                        const SizedBox(height: 10),
+                        _buildActionTile(
+                          title: 'Pusat Riwayat & Buku Besar',
+                          desc: 'Laporan omzet, piutang & audit kasir',
+                          icon: Icons.receipt_long_rounded,
+                          color: const Color(0xFF6366F1),
+                          route: '/global_history',
+                        ),
+                        const SizedBox(height: 10),
+                        _buildActionTile(
                           title: 'Kelola Item Laundry',
                           desc: 'Tambah & ubah variasi paket kiloan/satuan',
                           icon: Icons.local_laundry_service_rounded,
                           color: primaryColor,
                           route: '/tambah_item',
                         ),
-                        const SizedBox(height: 12),
+                        const SizedBox(height: 10),
                         _buildActionTile(
                           title: 'Kelola Item Setrika',
                           desc: 'Tambah & ubah variasi tarif gosok pakaian',
                           icon: Icons.iron_rounded,
                           color: const Color(0xFFF97316),
                           route: '/tambah_item_gosok',
+                        ),
+                        const SizedBox(height: 10),
+                        _buildActionTile(
+                          title: 'Terminal Debug & Log Sistem',
+                          desc: 'Live console Python, audit Bardi LAN & LG PAT',
+                          icon: Icons.terminal_rounded,
+                          color: const Color(0xFF0F172A),
+                          route: '/debug_console',
                         ),
                         const SizedBox(height: 16),
                         const Divider(color: Color(0xFFF1F5F9)),

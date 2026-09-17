@@ -112,9 +112,8 @@ class _PengeringContentState extends State<PengeringContent> {
     if (!mounted) return;
     setState(() => _isLoading = true);
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final userId = prefs.getInt('user_id');
-      final orders = await _orderRepo.getAllOrders(userId: userId);
+      // Machine queue is physical and shop-wide (global) across all cashiers
+      final orders = await _orderRepo.getAllOrders();
 
       final List<Order> dryingOrders = orders.where((order) {
         final items = order.items;
@@ -122,6 +121,7 @@ class _PengeringContentState extends State<PengeringContent> {
         return items.any((item) {
               final name = item.itemName.toLowerCase();
               return item.machineType == 'pengering' ||
+                  item.machineType == 'paket_cuci_kering' ||
                   name.contains('kering') ||
                   name.contains('pengering') ||
                   name.contains('dry');
@@ -144,6 +144,7 @@ class _PengeringContentState extends State<PengeringContent> {
         final dryItems = order.items.where((it) {
           final name = it.itemName.toLowerCase();
           return it.machineType == 'pengering' ||
+              it.machineType == 'paket_cuci_kering' ||
               name.contains('kering') ||
               name.contains('pengering') ||
               name.contains('dry');
@@ -1088,8 +1089,8 @@ class _PengeringContentState extends State<PengeringContent> {
 
     return GridView.builder(
       gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-        maxCrossAxisExtent: 280,
-        childAspectRatio: 1.1,
+        maxCrossAxisExtent: 310,
+        childAspectRatio: 1.05,
         crossAxisSpacing: 18,
         mainAxisSpacing: 18,
       ),
@@ -1152,7 +1153,6 @@ class _PengeringContentState extends State<PengeringContent> {
     }
 
     final bool waSent = entry != null && entry['wa_sent'] == true;
-    final bool isError = state == 'ERROR' || state == 'OFFLINE';
 
     final bool isPause = runState.toLowerCase().contains('pause') ||
         state.toLowerCase().contains('pause');
@@ -1163,6 +1163,10 @@ class _PengeringContentState extends State<PengeringContent> {
         state.contains('ON') ||
         (entry != null && entry['is_relay_on'] == true);
 
+    final bool isPureOffline = state == 'OFFLINE' ||
+        runState.toLowerCase() == 'offline (terputus)' ||
+        (runState.toLowerCase() == 'offline' && customerName.isEmpty);
+
     final bool isRunning = ((state == 'RUNNING' ||
                             state == 'RUN' ||
                             (runState.isNotEmpty &&
@@ -1171,6 +1175,7 @@ class _PengeringContentState extends State<PengeringContent> {
                              runState != 'Ready' &&
                              runState != 'Relay ON' &&
                              runState != 'Standby' &&
+                             runState != 'Offline (Terputus)' &&
                              runState != '-' &&
                              runState != 'unknown')) && !isPause);
 
@@ -1180,6 +1185,9 @@ class _PengeringContentState extends State<PengeringContent> {
       runState.toLowerCase().contains('offline') ||
       (entry != null && entry['is_offline'] == true)
     );
+
+    final bool isOffline = isPureOffline && !isOfflineRunning;
+    final bool isError = (state == 'ERROR' || isPureOffline) && !isOfflineRunning;
 
     final bool isBooking = !isRunning &&
         !isDetecting &&
@@ -1444,6 +1452,56 @@ class _PengeringContentState extends State<PengeringContent> {
                               ),
                       ),
                       const Spacer(),
+                      // Relay ON/OFF indicator pill
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isOffline
+                              ? const Color(0xFFF1F5F9)
+                              : (isRelayOn
+                                  ? const Color(0xFFFEF3C7)
+                                  : Colors.white.withValues(alpha: 0.75)),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: isOffline
+                                ? const Color(0xFFCBD5E1)
+                                : (isRelayOn
+                                    ? const Color(0xFFF59E0B)
+                                    : const Color(0xFF94A3B8)),
+                            width: 1,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              isOffline
+                                  ? Icons.wifi_off_rounded
+                                  : (isRelayOn ? Icons.bolt_rounded : Icons.power_off_rounded),
+                              size: 12,
+                              color: isOffline
+                                  ? const Color(0xFF94A3B8)
+                                  : (isRelayOn ? const Color(0xFFD97706) : const Color(0xFF64748B)),
+                            ),
+                            const SizedBox(width: 3),
+                            Text(
+                              isOffline ? 'TERPUTUS' : (isRelayOn ? 'RELAY ON' : 'RELAY OFF'),
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w900,
+                                color: isOffline
+                                    ? const Color(0xFF64748B)
+                                    : (isRelayOn ? const Color(0xFFB45309) : const Color(0xFF475569)),
+                                letterSpacing: 0.3,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
                       Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 10,
@@ -1499,7 +1557,7 @@ class _PengeringContentState extends State<PengeringContent> {
                     isDetecting
                         ? 'Menimbang Beban (Detecting)...'
                         : (isError
-                            ? (state == 'OFFLINE' ? 'Mesin Terputus (Offline)' : 'Gangguan Mesin (Error)')
+                            ? (isOffline ? 'Mesin Terputus (Offline)' : 'Gangguan Mesin (Error)')
                             : (isPause
                                 ? (remain.isNotEmpty && remain != '--:--'
                                     ? '$remain (Dijeda / Pause)'
@@ -1913,7 +1971,10 @@ class _PengeringContentState extends State<PengeringContent> {
             final qty = (it['quantity'] as num?)?.toInt() ?? 1;
             final mType = (it['machine_type'] as String?)?.toLowerCase();
             final iName = (it['item_name'] as String?)?.toLowerCase() ?? '';
-            if (mType == 'cuci' || iName.contains('cuci') || iName.contains('wash')) {
+            if (mType == 'paket_cuci_kering') {
+              orderWashCount += qty;
+              orderDryCount += qty;
+            } else if (mType == 'cuci' || iName.contains('cuci') || iName.contains('wash')) {
               orderWashCount += qty;
             } else if (mType == 'pengering' || iName.contains('kering') || iName.contains('pengering') || iName.contains('dry')) {
               orderDryCount += qty;
@@ -2942,8 +3003,8 @@ class _PengeringContentState extends State<PengeringContent> {
     for (var it in order.items) {
       final name = it.itemName.toLowerCase();
       final mType = (it.machineType ?? '').toLowerCase();
-      if (mType == 'cuci' || name.contains('cuci') || name.contains('wash')) hasCuci = true;
-      if (mType == 'pengering' || name.contains('kering') || name.contains('dry')) hasKering = true;
+      if (mType == 'cuci' || mType == 'paket_cuci_kering' || name.contains('cuci') || name.contains('wash')) hasCuci = true;
+      if (mType == 'pengering' || mType == 'paket_cuci_kering' || name.contains('kering') || name.contains('dry')) hasKering = true;
       if (mType == 'gosok' || mType == 'iron' || name.contains('gosok') || name.contains('setrika') || name.contains('lipat')) hasGosok = true;
     }
 
@@ -3377,6 +3438,7 @@ class _PengeringContentState extends State<PengeringContent> {
             .where((it) {
               final name = it.itemName.toLowerCase();
               return it.machineType == 'pengering' ||
+                  it.machineType == 'paket_cuci_kering' ||
                   name.contains('kering') ||
                   name.contains('pengering') ||
                   name.contains('dry');

@@ -13,7 +13,10 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = _SafeStreamWriter()
 
-from flask import Flask, Response, render_template, jsonify, request
+import debug_manager
+debug_manager.install_debug_logger()
+
+from flask import Flask, Response, render_template, jsonify, request, stream_with_context
 import requests
 try:
     from waitress import serve as waitress_serve
@@ -54,6 +57,14 @@ app.config['TEMPLATES_AUTO_RELOAD'] = True
 
 api_app = Flask('machines_api', static_folder='static')
 
+@app.after_request
+@api_app.after_request
+def _add_cors_headers(response):
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
+    response.headers['Access-Control-Allow-Headers'] = '*'
+    return response
+
 # -------------------
 # DASHBOARD ROUTES
 # -------------------
@@ -68,7 +79,7 @@ def sse_events():
         "X-Accel-Buffering": "no",
         "Content-Type": "text/event-stream; charset=utf-8"
     }
-    return Response(sse_manager.get_sse_stream(SSE_KEEP_ALIVE_TIMEOUT), 
+    return Response(stream_with_context(sse_manager.get_sse_stream(SSE_KEEP_ALIVE_TIMEOUT)),
                     mimetype="text/event-stream", headers=headers)
 
 # -------------------
@@ -102,21 +113,43 @@ def machines_json():
         run_state_display = parts[2]
         state_display = parts[1]
 
-        if key == "pengering" and not customer.get("name") and status_ready == "ready":
+        # Always check Tuya hardware online/offline status for dryers, even when customer order is assigned!
+        if key == "pengering":
             try:
                 tuya_stat = tuya_manager.get_cached_dryer_status(m.get("name"))
                 if not tuya_stat:
                     tuya_stat = tuya_manager.get_dryer_status(m.get("name"))
-                if tuya_stat and tuya_stat.get("success"):
+                if tuya_stat:
+                    is_online = bool(tuya_stat.get("online", False) and tuya_stat.get("success", False))
                     is_relay_on = bool(tuya_stat.get("switch", False))
                     cd = tuya_stat.get("countdown", 0)
-                    if is_relay_on:
-                        if cd > 0:
-                            m_cd = cd // 60
-                            s_cd = cd % 60
-                            remain_time_display = f"{m_cd}:{s_cd:02d}"
-                        run_state_display = "Relay ON"
-                        state_display = "RELAY ON"
+
+                    if is_online:
+                        # Smart plug is reachable on LAN/Cloud: CLEAR stale offline states!
+                        is_offline = False
+                        if state_display.upper() == "OFFLINE":
+                            state_display = "Ready"
+                        if "offline" in run_state_display.lower() and "running" not in run_state_display.lower():
+                            run_state_display = "Idle"
+
+                        # When machine is idle without customer, reflect exact hardware state
+                        if not customer.get("name") and status_ready == "ready":
+                            if is_relay_on:
+                                if cd > 0:
+                                    m_cd = cd // 60
+                                    s_cd = cd % 60
+                                    remain_time_display = f"{m_cd}:{s_cd:02d}"
+                                run_state_display = "Relay ON"
+                                state_display = "RELAY ON"
+                            else:
+                                run_state_display = "Idle"
+                                state_display = "READY"
+                    else:
+                        # Hardware is genuinely offline
+                        is_offline = True
+                        if not customer.get("name") and status_ready == "ready":
+                            state_display = "OFFLINE"
+                            run_state_display = "Offline (Terputus)"
             except Exception:
                 pass
 
@@ -556,10 +589,10 @@ def lg_status():
         "country": config.get("country", "ID"),
         "language": config.get("language", "id-ID"),
         "pat_token": config.get("pat_token", ""),
-        "interval_idle": config.get("interval_idle", 300),
-        "interval_booking": config.get("interval_booking", 180),
-        "interval_running_high": config.get("interval_running_high", 300),
-        "interval_running_low": config.get("interval_running_low", 120),
+        "interval_idle": config.get("interval_idle", 180),
+        "interval_booking": config.get("interval_booking", 120),
+        "interval_running_high": config.get("interval_running_high", 120),
+        "interval_running_low": config.get("interval_running_low", 30),
         "washer_duration_minutes": config.get("washer_duration_minutes", 40)
     })
 
@@ -593,35 +626,12 @@ def lg_settings():
         lg_manager.save_lg_config(config)
         return jsonify({"message": "Saved"})
 
-    config["interval_idle"] = config.get("interval_idle", 300)
-    config["interval_booking"] = config.get("interval_booking", 180)
-    config["interval_running_high"] = config.get("interval_running_high", 300)
-    config["interval_running_low"] = config.get("interval_running_low", 120)
+    config["interval_idle"] = config.get("interval_idle", 180)
+    config["interval_booking"] = config.get("interval_booking", 120)
+    config["interval_running_high"] = config.get("interval_running_high", 120)
+    config["interval_running_low"] = config.get("interval_running_low", 30)
     config["washer_duration_minutes"] = config.get("washer_duration_minutes", 40)
     return jsonify(config)
-
-# Legacy API endpoint (backward compatibility with Flutter app)
-@app.route('/<machine>/<action>', defaults={'nama': 'customer'}, methods=['GET', 'POST'])
-@app.route('/<machine>/<action>/<nama>', methods=['GET', 'POST'])
-@api_app.route('/<machine>/<action>', defaults={'nama': 'customer'}, methods=['GET', 'POST'])
-@api_app.route('/<machine>/<action>/<nama>', methods=['GET', 'POST'])
-def machine_action(machine, action, nama):
-    entity = machine_manager.resolve_entity(machine)
-    if not entity: return jsonify({"error": "unknown machine"}), 404
-
-    if action.lower() == PERINTAH_HIDUP.lower():
-        if machine_manager.get_machine_status(entity) == "unready":
-            return "unready", 423
-
-        res, code = machine_manager.start_machine_monitoring(
-            entity, source=nama, duration_seconds=300
-        )
-        return res, code
-    elif action.lower() == PERINTAH_MATI.lower():
-        res, code = machine_manager.stop_machine_monitoring(entity, source=nama)
-        return res, code
-    else:
-        return "invalid action", 400
 
 
 # -------------------
@@ -975,14 +985,12 @@ def api_wa_chatbot_status_cucian():
     if not phone and not order_id:
         return jsonify({"error": "Missing phone or order_id parameter"}), 400
         
-    import sqlite3
     import wa_bridge
-    from config import DB_PATH
-    
+    import database
+
     conn = None
     try:
-        conn = sqlite3.connect(DB_PATH)
-        conn.row_factory = sqlite3.Row
+        conn = database.get_db_connection(row_factory=True)
         cursor = conn.cursor()
         
         # Load all active timers to be used across scenarios
@@ -1558,22 +1566,31 @@ def api_connectivity():
     # LG ThinQ check (are we getting data from devices and connection is healthy?)
     thinq_ok = (len(lg_manager.get_discovered_devices()) > 0) and not lg_manager.thinq_degraded
 
-    # Bardi Tuya check
-    bardi_creds = tuya_manager.load_tuya_credentials()
-    bardi_configured = bool(bardi_creds.get("access_id") and bardi_creds.get("access_secret") and bardi_creds.get("app_uid"))
+    # Bardi Tuya check (verify if devices are actually reachable via LAN or Cloud)
     bardi_devices = tuya_manager.get_cz_devices()
-    bardi_ok = bardi_configured and (len(bardi_devices) > 0)
-    
+    bardi_online_count = 0
+    for d in bardi_devices:
+        d_name = d.get("name")
+        if d_name:
+            stat = tuya_manager.get_cached_dryer_status(d_name)
+            if not stat:
+                stat = tuya_manager.get_dryer_status(d_name)
+            if stat and stat.get("online") and stat.get("success"):
+                bardi_online_count += 1
+
+    bardi_ok = (bardi_online_count > 0)
+
     # WA service check
     wa_status = wa_bridge.get_wa_status()
     wa_ok = wa_status.get("connected", False)
-    
+
     return jsonify({
         "internet": internet_ok,
         "thinq": thinq_ok,
         "thinq_devices": len(lg_manager.get_discovered_devices()),
         "bardi": bardi_ok,
         "bardi_devices": len(bardi_devices),
+        "bardi_online_devices": bardi_online_count,
         "whatsapp": wa_ok,
         "whatsapp_details": wa_status
     })
@@ -1696,6 +1713,41 @@ def api_auth_verify_token():
     if not token_data:
         return jsonify({"success": False, "valid": False, "error": "Token tidak valid atau sudah kedaluwarsa"}), 401
     return jsonify({"success": True, "valid": True, "user": token_data})
+
+# -------------------
+# CUSTOMER COUPONS & LOYALTY API
+# -------------------
+@app.route('/api/coupons/transfer', methods=['POST'])
+@api_app.route('/api/coupons/transfer', methods=['POST'])
+def api_coupons_transfer():
+    """Secure atomic transfer of customer coupons requiring backend admin password authentication."""
+    data = request.get_json() or {}
+    from_customer_id = data.get('from_customer_id')
+    to_customer_id = data.get('to_customer_id')
+    amount = data.get('amount')
+    password = data.get('password', '')
+
+    if not password:
+        return jsonify({"success": False, "error": "Password otorisasi admin wajib dimasukkan."}), 401
+
+    client_ip = request.headers.get('X-Forwarded-For', request.remote_addr)
+    ok, msg, res = database.transfer_customer_coupons_backend(
+        from_customer_id=from_customer_id,
+        to_customer_id=to_customer_id,
+        amount=amount,
+        password=password,
+        ip_address=client_ip
+    )
+
+    if not ok:
+        status_code = 401 if ("Password admin salah" in msg or "otorisasi ditolak" in msg or "wajib dimasukkan" in msg) else 400
+        return jsonify({"success": False, "error": msg}), status_code
+
+    return jsonify({
+        "success": True,
+        "message": msg,
+        "data": res
+    })
 
 # -------------------
 # BACKEND-CENTRIC ORDERS & PRICING API
@@ -2058,6 +2110,74 @@ def tuya_devices():
     """
     devices = tuya_manager.get_cz_devices()
     return jsonify({"devices": devices})
+
+
+# -------------------
+# DEBUG & LIVE LOGGING ROUTES
+# -------------------
+@app.route('/api/debug/stream')
+@api_app.route('/api/debug/stream')
+def debug_stream():
+    """Real-time SSE stream of backend console output for developer debug terminal."""
+    print("[Flask] Entering debug_stream handler")
+    headers = {
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "Content-Type": "text/event-stream; charset=utf-8"
+    }
+    return Response(stream_with_context(debug_manager.get_debug_sse_stream()),
+                    mimetype="text/event-stream", headers=headers)
+
+@app.route('/api/debug/logs')
+@api_app.route('/api/debug/logs')
+def debug_logs():
+    """Return historical buffered log entries as JSON."""
+    logs = debug_manager.get_all_buffered_logs()
+    return jsonify({"success": True, "count": len(logs), "logs": logs})
+
+@app.route('/api/debug/clear', methods=['POST'])
+@api_app.route('/api/debug/clear', methods=['POST'])
+def debug_clear():
+    """Clear buffered debug logs."""
+    debug_manager.clear_buffered_logs()
+    return jsonify({"success": True, "message": "Logs cleared"})
+
+@app.route('/api/debug/run-diagnostics', methods=['POST'])
+@api_app.route('/api/debug/run-diagnostics', methods=['POST'])
+def debug_run_diagnostics():
+    """Trigger background hardware & network diagnostic audit."""
+    threading.Thread(target=debug_manager.run_full_diagnostics, daemon=True).start()
+    return jsonify({"success": True, "message": "Diagnostics audit initiated in background"})
+
+
+# -------------------
+# LEGACY ROUTES (Backward compatibility with Flutter app)
+# Must be defined AFTER all explicit /api routes to prevent wildcard shadowing
+# -------------------
+@app.route('/<machine>/<action>', defaults={'nama': 'customer'}, methods=['GET', 'POST'])
+@app.route('/<machine>/<action>/<nama>', methods=['GET', 'POST'])
+@api_app.route('/<machine>/<action>', defaults={'nama': 'customer'}, methods=['GET', 'POST'])
+@api_app.route('/<machine>/<action>/<nama>', methods=['GET', 'POST'])
+def machine_action(machine, action, nama):
+    if machine.lower() in ("api", "static", "events"):
+        return jsonify({"error": "Endpoint not found"}), 404
+
+    entity = machine_manager.resolve_entity(machine)
+    if not entity: return jsonify({"error": "unknown machine"}), 404
+
+    if action.lower() == PERINTAH_HIDUP.lower():
+        if machine_manager.get_machine_status(entity) == "unready":
+            return "unready", 423
+
+        res, code = machine_manager.start_machine_monitoring(
+            entity, source=nama, duration_seconds=300
+        )
+        return res, code
+    elif action.lower() == PERINTAH_MATI.lower():
+        res, code = machine_manager.stop_machine_monitoring(entity, source=nama)
+        return res, code
+    else:
+        return "invalid action", 400
 
 
 # -------------------

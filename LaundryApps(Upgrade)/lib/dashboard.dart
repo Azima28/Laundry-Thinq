@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:intl/intl.dart';
 import '../database/models/user_model.dart';
+import '../database/models/order_model.dart';
+import '../transactions/user_repository.dart';
 import 'screens/machines/cuci_screen.dart';
 import 'screens/machines/pengering_screen.dart';
 import 'screens/machines/machine_label_dialog.dart';
@@ -31,6 +33,7 @@ class _DashboardPageState extends State<DashboardPage> {
   bool _isSidebarExpanded = true;
   final MachineStatusService _statusService = MachineStatusService.instance;
   final DatabaseHelper _db = DatabaseHelper.instance;
+  UserModel? _currentUser;
 
   // Daily Quick Metrics Cache
   int _todayOrderCount = 0;
@@ -41,8 +44,30 @@ class _DashboardPageState extends State<DashboardPage> {
   @override
   void initState() {
     super.initState();
+    _currentUser = widget.user;
     _statusService.updates.addListener(_onStatusUpdate);
     _loadDailyMetrics();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_currentUser == null) {
+      final args = ModalRoute.of(context)?.settings.arguments;
+      if (args is UserModel) {
+        _currentUser = args;
+        _loadDailyMetrics();
+      }
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant DashboardPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.user != null && widget.user != oldWidget.user) {
+      _currentUser = widget.user;
+      _loadDailyMetrics();
+    }
   }
 
   @override
@@ -59,12 +84,26 @@ class _DashboardPageState extends State<DashboardPage> {
     if (_isLoadingMetrics) return;
     setState(() => _isLoadingMetrics = true);
     try {
+      if (_currentUser == null) {
+        final prefs = await SharedPreferences.getInstance();
+        final userId = prefs.getInt('user_id');
+        if (userId != null) {
+          _currentUser = await UserRepository().getUserById(userId);
+        }
+      }
+
       final todayStr = DateFormat('yyyy-MM-dd').format(DateTime.now());
       final orders = await _db.getOrdersByDate(todayStr);
 
+      final bool isAdmin = _currentUser?.role.toLowerCase() == 'admin';
+      List<Order> scopedOrders = orders;
+      if (!isAdmin && _currentUser?.id != null) {
+        scopedOrders = orders.where((o) => o.userId == _currentUser!.id).toList();
+      }
+
       int totalRev = 0;
       int readyCount = 0;
-      for (var o in orders) {
+      for (var o in scopedOrders) {
         totalRev += o.paidAmount;
         if (o.status.toLowerCase() == 'selesai' || o.status.toLowerCase() == 'siap diambil') {
           readyCount++;
@@ -73,7 +112,7 @@ class _DashboardPageState extends State<DashboardPage> {
 
       if (mounted) {
         setState(() {
-          _todayOrderCount = orders.length;
+          _todayOrderCount = scopedOrders.length;
           _todayRevenue = totalRev;
           _readyOrdersCount = readyCount;
           _isLoadingMetrics = false;
@@ -245,7 +284,8 @@ class _DashboardPageState extends State<DashboardPage> {
 
   @override
   Widget build(BuildContext context) {
-    final String displayName = widget.user?.username ?? 'Kasir';
+    final user = _currentUser ?? widget.user;
+    final String displayName = (user?.username != null && user!.username.isNotEmpty) ? user.username : 'Kasir';
 
     return CallbackShortcuts(
       bindings: {
@@ -720,21 +760,27 @@ class _DashboardPageState extends State<DashboardPage> {
                   ),
                 ),
                 const SizedBox(width: 6),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: widget.user?.role == 'admin' ? StyleConstants.secondaryColor : StyleConstants.successColor,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Text(
-                    widget.user?.role == 'admin' ? 'ADMIN' : 'KASIR',
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 9,
-                      fontWeight: FontWeight.w900,
-                      letterSpacing: 0.4,
-                    ),
-                  ),
+                Builder(
+                  builder: (_) {
+                    final user = _currentUser ?? widget.user;
+                    final bool isAdmin = user?.role.toLowerCase() == 'admin';
+                    return Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: isAdmin ? StyleConstants.secondaryColor : StyleConstants.successColor,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        isAdmin ? 'ADMIN' : 'KASIR',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 9,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+                    );
+                  },
                 ),
               ],
             ),
@@ -1022,20 +1068,25 @@ class _DashboardPageState extends State<DashboardPage> {
                       const Spacer(),
 
                       // Admin Shortcut
-                      if (widget.user?.role == 'admin') ...[
-                        ElevatedButton.icon(
-                          onPressed: () => _navigate(context, '/admin_dashboard'),
-                          icon: const Icon(Icons.admin_panel_settings_rounded, size: 16),
-                          label: const Text('Portal Kontrol Admin & Staf', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: StyleConstants.sidebarBackground,
-                            foregroundColor: Colors.white,
-                            minimumSize: const Size.fromHeight(42),
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                            elevation: 0,
-                          ),
-                        ),
-                      ],
+                      Builder(
+                        builder: (_) {
+                          final user = _currentUser ?? widget.user;
+                          final bool isAdmin = user?.role.toLowerCase() == 'admin';
+                          if (!isAdmin) return const SizedBox.shrink();
+                          return ElevatedButton.icon(
+                            onPressed: () => _navigate(context, '/admin_dashboard'),
+                            icon: const Icon(Icons.admin_panel_settings_rounded, size: 16),
+                            label: const Text('Portal Kontrol Admin & Staf', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: StyleConstants.sidebarBackground,
+                              foregroundColor: Colors.white,
+                              minimumSize: const Size.fromHeight(42),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                              elevation: 0,
+                            ),
+                          );
+                        },
+                      ),
                     ],
                   ),
                 ),
@@ -1049,11 +1100,14 @@ class _DashboardPageState extends State<DashboardPage> {
 
   // KPI Ribbon 4 Cards
   Widget _buildKpiRibbonRow() {
+    final user = _currentUser ?? widget.user;
+    final bool isAdmin = user?.role.toLowerCase() == 'admin';
+
     return Row(
       children: [
         Expanded(
           child: _buildKpiCard(
-            title: 'ORDER HARI INI',
+            title: isAdmin ? 'ORDER HARI INI (GLOBAL)' : 'ORDER HARI INI (SAYA)',
             value: '$_todayOrderCount Nota',
             icon: Icons.receipt_rounded,
             color: StyleConstants.primaryColor,
@@ -1062,7 +1116,7 @@ class _DashboardPageState extends State<DashboardPage> {
         const SizedBox(width: 12),
         Expanded(
           child: _buildKpiCard(
-            title: 'KAS MASUK HARI INI',
+            title: isAdmin ? 'KAS MASUK (GLOBAL)' : 'KAS MASUK (SAYA)',
             value: formatRp(_todayRevenue),
             icon: Icons.payments_rounded,
             color: StyleConstants.successColor,

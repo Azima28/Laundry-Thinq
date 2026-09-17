@@ -230,8 +230,11 @@ class DatabaseHelper {
             await _ensureOrderLoyaltyColumns(db);
             await _ensureQrisColumns(db);
             await _ensureExpensesTable(db);
+            await _ensureStockLogsTable(db);
+            await _ensureOrderDraftsTable(db);
             await _ensureDurationDaysColumn(db);
             await _ensureStaffRestockableColumn(db);
+            await _ensureEarnLoyaltyColumns(db);
             await _migrateExistingItems(db);
             await _ensureIndexes(db);
           },
@@ -493,6 +496,52 @@ class DatabaseHelper {
     }
   }
 
+  Future<void> _ensureStockLogsTable(Database db) async {
+    try {
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS stock_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          item_id INTEGER NOT NULL,
+          item_name TEXT NOT NULL,
+          previous_stock INTEGER NOT NULL DEFAULT 0,
+          added_amount INTEGER NOT NULL DEFAULT 0,
+          new_stock INTEGER NOT NULL DEFAULT 0,
+          user_id INTEGER,
+          user_name TEXT,
+          type TEXT NOT NULL DEFAULT 'restock',
+          notes TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (item_id) REFERENCES transactions (id)
+        )
+      ''');
+    } catch (e) {
+      print('Error ensuring stock_logs table: $e');
+    }
+  }
+
+  Future<void> _ensureOrderDraftsTable(Database db) async {
+    try {
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS order_drafts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          customer_name TEXT NOT NULL,
+          customer_phone TEXT,
+          total_amount INTEGER NOT NULL DEFAULT 0,
+          items_count INTEGER NOT NULL DEFAULT 0,
+          quantities_json TEXT NOT NULL,
+          cart_order_json TEXT NOT NULL,
+          notes_json TEXT NOT NULL,
+          tub_notes_json TEXT NOT NULL,
+          user_id INTEGER,
+          user_name TEXT,
+          created_at TEXT NOT NULL
+        )
+      ''');
+    } catch (e) {
+      print('Error ensuring order_drafts table: $e');
+    }
+  }
+
   Future<void> _createDB(Database db, int version) async {
     await db.execute('''
       CREATE TABLE transactions (
@@ -508,6 +557,7 @@ class DatabaseHelper {
         parent_id INTEGER,
         is_used INTEGER NOT NULL DEFAULT 0,
         duration_days INTEGER,
+        earn_loyalty INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL,
         FOREIGN KEY (parent_id) REFERENCES transactions (id)
       )
@@ -548,6 +598,7 @@ class DatabaseHelper {
         quantity INTEGER NOT NULL,
         price INTEGER NOT NULL,
         note TEXT,
+        earn_loyalty INTEGER NOT NULL DEFAULT 1,
         FOREIGN KEY (order_id) REFERENCES orders (id),
         FOREIGN KEY (item_id) REFERENCES transactions (id)
       )
@@ -626,6 +677,40 @@ class DatabaseHelper {
         name TEXT NOT NULL,
         amount INTEGER NOT NULL,
         date TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE stock_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id INTEGER NOT NULL,
+        item_name TEXT NOT NULL,
+        previous_stock INTEGER NOT NULL DEFAULT 0,
+        added_amount INTEGER NOT NULL DEFAULT 0,
+        new_stock INTEGER NOT NULL DEFAULT 0,
+        user_id INTEGER,
+        user_name TEXT,
+        type TEXT NOT NULL DEFAULT 'restock',
+        notes TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (item_id) REFERENCES transactions (id)
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE order_drafts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        customer_name TEXT NOT NULL,
+        customer_phone TEXT,
+        total_amount INTEGER NOT NULL DEFAULT 0,
+        items_count INTEGER NOT NULL DEFAULT 0,
+        quantities_json TEXT NOT NULL,
+        cart_order_json TEXT NOT NULL,
+        notes_json TEXT NOT NULL,
+        tub_notes_json TEXT NOT NULL,
+        user_id INTEGER,
+        user_name TEXT,
         created_at TEXT NOT NULL
       )
     ''');
@@ -755,16 +840,25 @@ class DatabaseHelper {
           'quantity': item.quantity,
           'price': item.price,
           'note': item.note != null ? DbEncryptionHelper.encrypt(item.note!) : null,
+          'earn_loyalty': item.earnLoyalty ? 1 : 0,
         });
 
         final nameLower = item.itemName.toLowerCase();
         final mType = (item.machineType ?? '').toLowerCase();
+        final bool isPaket = mType == 'paket_cuci_kering';
         final bool isIron = mType == 'gosok' || mType == 'iron' || nameLower.contains('gosok') || nameLower.contains('setrika') || nameLower.contains('iron') || nameLower.contains('lipat');
         final bool isDry = mType == 'pengering' || nameLower.contains('kering saja') || nameLower.contains('pengering') || nameLower.contains('dry');
-        final bool isWash = (mType == 'cuci' || nameLower.contains('cuci') || nameLower.contains('wash') || nameLower.contains('basah')) && !nameLower.contains('kering saja') && !isIron;
+        final bool isWash = (mType == 'cuci' || nameLower.contains('cuci') || nameLower.contains('wash') || nameLower.contains('basah')) && !nameLower.contains('kering saja') && !isIron && !isPaket;
 
-        if (isWash) {
-          washQty += item.quantity;
+        if (isPaket) {
+          if (item.earnLoyalty && item.price > 0) {
+            washQty += item.quantity;
+          }
+          dryQty += item.quantity;
+        } else if (isWash) {
+          if (item.earnLoyalty && item.price > 0) {
+            washQty += item.quantity;
+          }
         } else if (isDry) {
           dryQty += item.quantity;
         } else if (isIron) {
@@ -808,7 +902,8 @@ class DatabaseHelper {
           int lifetimeIron = (custMap['iron_count_lifetime'] as num?)?.toInt() ?? 0;
           int lifetimeSpent = (custMap['total_spent_lifetime'] as num?)?.toInt() ?? 0;
 
-          final int paidWashQty = order.loyaltyClaimed ? (washQty - 1).clamp(0, 999999) : washQty;
+          // washQty strictly counts paid wash items that earn loyalty (price > 0 && earnLoyalty)
+          final int paidWashQty = washQty;
 
           if (order.loyaltyClaimed) {
             activeStamps = (activeStamps - order.stampsUsed).clamp(0, 999999);
@@ -837,7 +932,7 @@ class DatabaseHelper {
             whereArgs: [custId],
           );
         } else {
-          final int paidWashQty = order.loyaltyClaimed ? (washQty - 1).clamp(0, 999999) : washQty;
+          final int paidWashQty = washQty;
           int activeStamps = paidWashQty;
           int rewardsClaimed = 0;
           if (order.loyaltyClaimed) {
@@ -877,9 +972,9 @@ class DatabaseHelper {
     return Future.wait(
       orderMaps.map((orderMap) async {
         final List<Map<String, dynamic>> itemMaps = await db.rawQuery('''
-          SELECT oi.*, t.machine_type 
-          FROM order_items oi 
-          LEFT JOIN transactions t ON oi.item_id = t.id 
+          SELECT oi.*, t.machine_type, t.earn_loyalty as item_earn_loyalty
+          FROM order_items oi
+          LEFT JOIN transactions t ON oi.item_id = t.id
           WHERE oi.order_id = ?
         ''', [orderMap['id']]);
 
@@ -901,9 +996,9 @@ class DatabaseHelper {
     return Future.wait(
       orderMaps.map((orderMap) async {
         final List<Map<String, dynamic>> itemMaps = await db.rawQuery('''
-          SELECT oi.*, t.machine_type 
-          FROM order_items oi 
-          LEFT JOIN transactions t ON oi.item_id = t.id 
+          SELECT oi.*, t.machine_type, t.earn_loyalty as item_earn_loyalty
+          FROM order_items oi
+          LEFT JOIN transactions t ON oi.item_id = t.id
           WHERE oi.order_id = ?
         ''', [orderMap['id']]);
 
@@ -924,9 +1019,9 @@ class DatabaseHelper {
     if (orderMaps.isEmpty) return null;
 
     final List<Map<String, dynamic>> itemMaps = await db.rawQuery('''
-      SELECT oi.*, t.machine_type 
-      FROM order_items oi 
-      LEFT JOIN transactions t ON oi.item_id = t.id 
+      SELECT oi.*, t.machine_type, t.earn_loyalty as item_earn_loyalty
+      FROM order_items oi
+      LEFT JOIN transactions t ON oi.item_id = t.id
       WHERE oi.order_id = ?
     ''', [id]);
 
@@ -992,7 +1087,8 @@ class DatabaseHelper {
           'item_name': item.itemName,
           'quantity': item.quantity,
           'price': item.price,
-          'note': item.note,
+          'note': item.note != null ? DbEncryptionHelper.encrypt(item.note!) : null,
+          'earn_loyalty': item.earnLoyalty ? 1 : 0,
         });
       }
     });
@@ -1025,7 +1121,7 @@ class DatabaseHelper {
     final List<Order> orders = [];
     for (var orderMap in orderMaps) {
       final List<Map<String, dynamic>> itemMaps = await db.rawQuery('''
-        SELECT oi.*, t.machine_type
+        SELECT oi.*, t.machine_type, t.earn_loyalty as item_earn_loyalty
         FROM order_items oi
         LEFT JOIN transactions t ON oi.item_id = t.id
         WHERE oi.order_id = ?
@@ -1267,6 +1363,71 @@ class DatabaseHelper {
     return await db.query('machine_usage_history', orderBy: 'started_at DESC');
   }
 
+  // --- Stock Update & Restock Logs ---
+  Future<int> insertStockLog(Map<String, dynamic> log) async {
+    final db = await database;
+    return await db.insert('stock_logs', log);
+  }
+
+  Future<List<Map<String, dynamic>>> getStockLogsByDate(String dateStr, {int? userId}) async {
+    final db = await database;
+    if (userId != null) {
+      return await db.query(
+        'stock_logs',
+        where: "substr(created_at, 1, 10) = ? AND user_id = ?",
+        whereArgs: [dateStr, userId],
+        orderBy: 'created_at DESC',
+      );
+    }
+    return await db.query(
+      'stock_logs',
+      where: "substr(created_at, 1, 10) = ?",
+      whereArgs: [dateStr],
+      orderBy: 'created_at DESC',
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getAllStockLogs({int? userId}) async {
+    final db = await database;
+    if (userId != null) {
+      return await db.query(
+        'stock_logs',
+        where: "user_id = ?",
+        whereArgs: [userId],
+        orderBy: 'created_at DESC',
+      );
+    }
+    return await db.query('stock_logs', orderBy: 'created_at DESC');
+  }
+
+  // --- Order Drafts Management ---
+  Future<int> insertOrderDraft(Map<String, dynamic> draft) async {
+    final db = await database;
+    return await db.insert('order_drafts', draft);
+  }
+
+  Future<List<Map<String, dynamic>>> getAllOrderDrafts() async {
+    final db = await database;
+    return await db.query('order_drafts', orderBy: 'created_at DESC');
+  }
+
+  Future<int> deleteOrderDraft(int id) async {
+    final db = await database;
+    return await db.delete('order_drafts', where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<int> deleteMultipleOrderDrafts(List<int> ids) async {
+    if (ids.isEmpty) return 0;
+    final db = await database;
+    final placeholders = List.filled(ids.length, '?').join(',');
+    return await db.delete('order_drafts', where: 'id IN ($placeholders)', whereArgs: ids);
+  }
+
+  Future<int> deleteAllOrderDrafts() async {
+    final db = await database;
+    return await db.delete('order_drafts');
+  }
+
   Future<void> close() async {
     final db = await database;
     db.close();
@@ -1299,6 +1460,30 @@ class DatabaseHelper {
       }
     } catch (e) {
       print('Error ensuring is_staff_restockable column: $e');
+    }
+  }
+
+  Future<void> _ensureEarnLoyaltyColumns(Database db) async {
+    try {
+      final List<Map<String, dynamic>> transColumns =
+          await db.rawQuery('PRAGMA table_info(transactions)');
+      final bool hasTransCol =
+          transColumns.any((column) => column['name'] == 'earn_loyalty');
+
+      if (!hasTransCol) {
+        await db.execute('ALTER TABLE transactions ADD COLUMN earn_loyalty INTEGER NOT NULL DEFAULT 1');
+      }
+
+      final List<Map<String, dynamic>> itemColumns =
+          await db.rawQuery('PRAGMA table_info(order_items)');
+      final bool hasItemCol =
+          itemColumns.any((column) => column['name'] == 'earn_loyalty');
+
+      if (!hasItemCol) {
+        await db.execute('ALTER TABLE order_items ADD COLUMN earn_loyalty INTEGER NOT NULL DEFAULT 1');
+      }
+    } catch (e) {
+      print('Error ensuring earn_loyalty column: $e');
     }
   }
 
@@ -1526,6 +1711,77 @@ class DatabaseHelper {
     return maps.first;
   }
 
+  /// Mentransfer kupon cuci aktif antar pelanggan (dari [fromCustomerId] ke [toCustomerId]).
+  /// Berjalan dalam transaksi SQLite atomik agar integritas data terjamin.
+  Future<Map<String, dynamic>> transferCustomerCoupons({
+    required int fromCustomerId,
+    required int toCustomerId,
+    required int amount,
+  }) async {
+    if (fromCustomerId == toCustomerId) {
+      return {'success': false, 'error': 'Pelanggan sumber dan tujuan tidak boleh sama.'};
+    }
+    if (amount <= 0) {
+      return {'success': false, 'error': 'Jumlah kupon yang ditransfer harus minimal 1.'};
+    }
+
+    final db = await database;
+    return await db.transaction((txn) async {
+      final fromRows = await txn.query('customers', where: 'id = ?', whereArgs: [fromCustomerId]);
+      if (fromRows.isEmpty) {
+        return {'success': false, 'error': 'Data pelanggan sumber tidak ditemukan.'};
+      }
+      final toRows = await txn.query('customers', where: 'id = ?', whereArgs: [toCustomerId]);
+      if (toRows.isEmpty) {
+        return {'success': false, 'error': 'Data pelanggan tujuan tidak ditemukan.'};
+      }
+
+      final fromCust = fromRows.first;
+      final toCust = toRows.first;
+
+      final int fromActive = (fromCust['wash_count_active'] as num?)?.toInt() ?? 0;
+      final int toActive = (toCust['wash_count_active'] as num?)?.toInt() ?? 0;
+
+      final fromNameDecrypted = DbEncryptionHelper.decrypt(fromCust['name']?.toString() ?? '');
+      final toNameDecrypted = DbEncryptionHelper.decrypt(toCust['name']?.toString() ?? '');
+
+      if (fromActive < amount) {
+        return {
+          'success': false,
+          'error': 'Kupon $fromNameDecrypted tidak mencukupi. Tersedia: $fromActive kupon, ingin transfer: $amount kupon.',
+        };
+      }
+
+      final newFromActive = fromActive - amount;
+      final newToActive = toActive + amount;
+
+      await txn.update(
+        'customers',
+        {'wash_count_active': newFromActive},
+        where: 'id = ?',
+        whereArgs: [fromCustomerId],
+      );
+
+      await txn.update(
+        'customers',
+        {'wash_count_active': newToActive},
+        where: 'id = ?',
+        whereArgs: [toCustomerId],
+      );
+
+      return {
+        'success': true,
+        'from_id': fromCustomerId,
+        'to_id': toCustomerId,
+        'from_name': fromNameDecrypted,
+        'to_name': toNameDecrypted,
+        'amount': amount,
+        'from_remaining': newFromActive,
+        'to_new_balance': newToActive,
+      };
+    });
+  }
+
   Future<bool> checkIfCustomerPhoneExists(String phone) async {
     final db = await database;
     final List<Map<String, dynamic>> maps = await db.query(
@@ -1534,6 +1790,65 @@ class DatabaseHelper {
       whereArgs: [DbEncryptionHelper.encrypt(phone)],
     );
     return maps.isNotEmpty;
+  }
+
+  /// Memeriksa apakah nama pelanggan sudah terdaftar (case-insensitive & trimmed).
+  /// [excludeId] opsional untuk mengecualikan ID tertentu saat proses update.
+  Future<bool> checkIfCustomerNameExists(String name, {int? excludeId}) async {
+    final cleanName = name.trim().toLowerCase();
+    if (cleanName.isEmpty) return false;
+    final all = await getAllCustomers();
+    for (final row in all) {
+      final rowId = row['id'] as int?;
+      if (excludeId != null && rowId == excludeId) {
+        continue;
+      }
+      final rawName = row['name']?.toString() ?? '';
+      final decryptedName = DbEncryptionHelper.decrypt(rawName).trim().toLowerCase();
+      if (decryptedName == cleanName) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Mencari data pelanggan berdasarkan nama (case-insensitive & trimmed).
+  Future<Map<String, dynamic>?> getCustomerByName(String name, {int? excludeId}) async {
+    final cleanName = name.trim().toLowerCase();
+    if (cleanName.isEmpty) return null;
+    final all = await getAllCustomers();
+    for (final row in all) {
+      final rowId = row['id'] as int?;
+      if (excludeId != null && rowId == excludeId) {
+        continue;
+      }
+      final rawName = row['name']?.toString() ?? '';
+      final decryptedName = DbEncryptionHelper.decrypt(rawName).trim().toLowerCase();
+      if (decryptedName == cleanName) {
+        return row;
+      }
+    }
+    return null;
+  }
+
+  /// Mengidentifikasi nama-nama pelanggan yang terlanjur terdaftar ganda di database.
+  Future<Set<String>> getDuplicateCustomerNames() async {
+    final all = await getAllCustomers();
+    final Map<String, int> counts = {};
+    for (final row in all) {
+      final rawName = row['name']?.toString() ?? '';
+      final decryptedName = DbEncryptionHelper.decrypt(rawName).trim().toLowerCase();
+      if (decryptedName.isNotEmpty && decryptedName != '-' && decryptedName != 'pelanggan') {
+        counts[decryptedName] = (counts[decryptedName] ?? 0) + 1;
+      }
+    }
+    final Set<String> duplicates = {};
+    counts.forEach((name, count) {
+      if (count > 1) {
+        duplicates.add(name);
+      }
+    });
+    return duplicates;
   }
 
   // --- Expenses Methods ---
@@ -1579,9 +1894,9 @@ class DatabaseHelper {
     return Future.wait(
       orderMaps.map((orderMap) async {
         final List<Map<String, dynamic>> itemMaps = await db.rawQuery('''
-          SELECT oi.*, t.machine_type 
-          FROM order_items oi 
-          LEFT JOIN transactions t ON oi.item_id = t.id 
+          SELECT oi.*, t.machine_type, t.earn_loyalty as item_earn_loyalty
+          FROM order_items oi
+          LEFT JOIN transactions t ON oi.item_id = t.id
           WHERE oi.order_id = ?
         ''', [orderMap['id']]);
 
@@ -1649,12 +1964,20 @@ class DatabaseHelper {
           for (var it in o.items) {
             final n = it.itemName.toLowerCase();
             final m = (it.machineType ?? '').toLowerCase();
+            final bool isPaket = m == 'paket_cuci_kering';
             final bool isIron = m == 'gosok' || m == 'iron' || n.contains('gosok') || n.contains('setrika') || n.contains('iron') || n.contains('lipat');
             final bool isDry = m == 'pengering' || n.contains('kering saja') || n.contains('pengering') || n.contains('dry');
-            final bool isWash = (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) && !n.contains('kering saja') && !isIron;
+            final bool isWash = (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) && !n.contains('kering saja') && !isIron && !isPaket;
 
-            if (isWash) {
-              orderWash += it.quantity;
+            if (isPaket) {
+              if (it.earnLoyalty && it.price > 0) {
+                orderWash += it.quantity;
+              }
+              orderDry += it.quantity;
+            } else if (isWash) {
+              if (it.earnLoyalty && it.price > 0) {
+                orderWash += it.quantity;
+              }
             } else if (isDry) {
               orderDry += it.quantity;
             } else if (isIron) {
@@ -1672,8 +1995,8 @@ class DatabaseHelper {
         if (orderSpent > lifetimeSpent) lifetimeSpent = orderSpent;
         if (orderClaimed > rewardsClaimed) rewardsClaimed = orderClaimed;
 
-        // If customer record active stamps is 0 but had past washes without claiming
-        if (activeStamps == 0 && lifetimeWash > 0 && rewardsClaimed == 0) {
+        // Only backfill active stamps from past orders if customer record does not exist in DB yet
+        if (cust == null && activeStamps == 0 && lifetimeWash > 0 && rewardsClaimed == 0) {
           activeStamps = lifetimeWash;
         }
       } catch (_) {}

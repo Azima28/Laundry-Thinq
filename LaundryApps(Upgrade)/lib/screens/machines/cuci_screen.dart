@@ -129,16 +129,17 @@ class _CuciContentState extends State<CuciContent> {
     if (!mounted) return;
     setState(() => _isLoading = true);
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final userId = prefs.getInt('user_id');
-      final orders = await _orderRepo.getAllOrders(userId: userId);
+      // Machine queue is physical and shop-wide (global) across all cashiers
+      final orders = await _orderRepo.getAllOrders();
 
       final List<Order> washingOrders = orders.where((order) {
         final items = order.items;
         final st = order.status.toLowerCase();
         return items.any((item) {
               final name = item.itemName.toLowerCase();
-              return item.machineType == 'cuci' ||
+              final mType = (item.machineType ?? '').toLowerCase();
+              return mType == 'cuci' ||
+                  mType == 'paket_cuci_kering' ||
                   name.contains('cuci') ||
                   name.contains('wash');
             }) &&
@@ -159,7 +160,9 @@ class _CuciContentState extends State<CuciContent> {
       for (final order in washingOrders) {
         final washingItems = order.items.where((it) {
           final name = it.itemName.toLowerCase();
-          return it.machineType == 'cuci' ||
+          final mType = (it.machineType ?? '').toLowerCase();
+          return mType == 'cuci' ||
+              mType == 'paket_cuci_kering' ||
               name.contains('cuci') ||
               name.contains('wash');
         }).toList();
@@ -1937,7 +1940,10 @@ class _CuciContentState extends State<CuciContent> {
             final qty = (it['quantity'] as num?)?.toInt() ?? 1;
             final mType = (it['machine_type'] as String?)?.toLowerCase();
             final iName = (it['item_name'] as String?)?.toLowerCase() ?? '';
-            if (mType == 'cuci' || iName.contains('cuci') || iName.contains('wash')) {
+            if (mType == 'paket_cuci_kering') {
+              orderWashCount += qty;
+              orderDryCount += qty;
+            } else if (mType == 'cuci' || iName.contains('cuci') || iName.contains('wash')) {
               orderWashCount += qty;
             } else if (mType == 'pengering' || iName.contains('kering') || iName.contains('pengering') || iName.contains('dry')) {
               orderDryCount += qty;
@@ -2966,6 +2972,10 @@ class _CuciContentState extends State<CuciContent> {
     for (var it in order.items) {
       final name = it.itemName.toLowerCase();
       final mType = (it.machineType ?? '').toLowerCase();
+      if (mType == 'paket_cuci_kering') {
+        hasCuci = true;
+        hasKering = true;
+      }
       if (mType == 'cuci' || name.contains('cuci') || name.contains('wash')) hasCuci = true;
       if (mType == 'pengering' || name.contains('kering') || name.contains('dry')) hasKering = true;
       if (mType == 'gosok' || mType == 'iron' || name.contains('gosok') || name.contains('setrika') || name.contains('lipat')) hasGosok = true;
@@ -3400,7 +3410,9 @@ class _CuciContentState extends State<CuciContent> {
         totalWashingQty = dbOrder.items
             .where((it) {
               final name = it.itemName.toLowerCase();
-              return it.machineType == 'cuci' ||
+              final mType = (it.machineType ?? '').toLowerCase();
+              return mType == 'cuci' ||
+                  mType == 'paket_cuci_kering' ||
                   name.contains('cuci') ||
                   name.contains('wash');
             })

@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:laundry_apps/database/models/database_helper.dart';
 import 'package:laundry_apps/database/models/machine_model.dart';
 import 'package:laundry_apps/services/backend_services_manager.dart';
+import 'package:laundry_apps/services/machine_status_service.dart';
 
 class LgThinqSettingsScreen extends StatefulWidget {
   const LgThinqSettingsScreen({Key? key}) : super(key: key);
@@ -18,10 +19,10 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
   final TextEditingController _countryCtrl = TextEditingController(text: 'ID');
   final TextEditingController _langCtrl = TextEditingController(text: 'id-ID');
   final TextEditingController _patTokenCtrl = TextEditingController();
-  final TextEditingController _intervalIdleCtrl = TextEditingController(text: '300');
-  final TextEditingController _intervalBookingCtrl = TextEditingController(text: '180');
-  final TextEditingController _intervalRunningHighCtrl = TextEditingController(text: '300');
-  final TextEditingController _intervalRunningLowCtrl = TextEditingController(text: '120');
+  final TextEditingController _intervalIdleCtrl = TextEditingController(text: '180');
+  final TextEditingController _intervalBookingCtrl = TextEditingController(text: '120');
+  final TextEditingController _intervalRunningHighCtrl = TextEditingController(text: '120');
+  final TextEditingController _intervalRunningLowCtrl = TextEditingController(text: '30');
   final TextEditingController _washerDurationCtrl = TextEditingController(text: '40');
 
   bool _isLoading = false;
@@ -60,8 +61,9 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
   }
 
   Future<void> _loadBaseUrlAndStatus() async {
+    final baseUrl = MachineStatusService.instance.baseUrl;
     setState(() {
-      _apiBaseUrl = 'http://localhost:5001/';
+      _apiBaseUrl = baseUrl.endsWith('/') ? baseUrl : '$baseUrl/';
     });
     _fetchStatus();
   }
@@ -130,10 +132,10 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
           _countryCtrl.text = data['country'] ?? 'ID';
           _langCtrl.text = data['language'] ?? 'id-ID';
           _patTokenCtrl.text = data['pat_token'] ?? '';
-          _intervalIdleCtrl.text = (data['interval_idle'] ?? 300).toString();
-          _intervalBookingCtrl.text = (data['interval_booking'] ?? 180).toString();
-          _intervalRunningHighCtrl.text = (data['interval_running_high'] ?? 300).toString();
-          _intervalRunningLowCtrl.text = (data['interval_running_low'] ?? 120).toString();
+          _intervalIdleCtrl.text = (data['interval_idle'] ?? 180).toString();
+          _intervalBookingCtrl.text = (data['interval_booking'] ?? 120).toString();
+          _intervalRunningHighCtrl.text = (data['interval_running_high'] ?? 120).toString();
+          _intervalRunningLowCtrl.text = (data['interval_running_low'] ?? 30).toString();
           _washerDurationMinutes = (data['washer_duration_minutes'] ?? 40);
           _washerDurationCtrl.text = _washerDurationMinutes.toString();
         });
@@ -160,10 +162,10 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
           'country': _countryCtrl.text.trim(),
           'language': _langCtrl.text.trim(),
           'pat_token': _patTokenCtrl.text.trim(),
-          'interval_idle': int.tryParse(_intervalIdleCtrl.text.trim()) ?? 300,
-          'interval_booking': int.tryParse(_intervalBookingCtrl.text.trim()) ?? 180,
-          'interval_running_high': int.tryParse(_intervalRunningHighCtrl.text.trim()) ?? 300,
-          'interval_running_low': int.tryParse(_intervalRunningLowCtrl.text.trim()) ?? 120,
+          'interval_idle': int.tryParse(_intervalIdleCtrl.text.trim()) ?? 180,
+          'interval_booking': int.tryParse(_intervalBookingCtrl.text.trim()) ?? 120,
+          'interval_running_high': int.tryParse(_intervalRunningHighCtrl.text.trim()) ?? 120,
+          'interval_running_low': int.tryParse(_intervalRunningLowCtrl.text.trim()) ?? 30,
           'washer_duration_minutes': int.tryParse(_washerDurationCtrl.text.trim()) ?? 40,
         }),
       );
@@ -931,15 +933,15 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('Idle (Tidak Ada Pelanggan)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                      const Text('Tahap 1: Idle (Mesin Mati / Off)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                       const SizedBox(height: 4),
-                      const Text('Pemeriksaan berkala saat mesin standby.', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                      const Text('Pemeriksaan berkala saat mesin nganggur (180 detik / 3 menit).', style: TextStyle(fontSize: 11, color: Colors.grey)),
                       const SizedBox(height: 8),
                       TextField(
                         controller: _intervalIdleCtrl,
                         keyboardType: TextInputType.number,
                         decoration: const InputDecoration(
-                          hintText: '300',
+                          hintText: '180',
                           border: OutlineInputBorder(),
                           suffixText: 'detik',
                         ),
@@ -952,15 +954,15 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('Booking (Baru Aktif)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                      const Text('Tahap 2: Booking (Baru Dipesan)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                       const SizedBox(height: 4),
-                      const Text('Pemeriksaan setelah kasir mengklik Mulai.', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                      const Text('Pemeriksaan saat kasir klik Mulai (120 detik / 2 menit).', style: TextStyle(fontSize: 11, color: Colors.grey)),
                       const SizedBox(height: 8),
                       TextField(
                         controller: _intervalBookingCtrl,
                         keyboardType: TextInputType.number,
                         decoration: const InputDecoration(
-                          hintText: '180',
+                          hintText: '120',
                           border: OutlineInputBorder(),
                           suffixText: 'detik',
                         ),
@@ -977,15 +979,15 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('Running (Sisa > 8 Menit)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                      const Text('Tahap 4 Fase A: Running (> 8 Menit)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                       const SizedBox(height: 4),
-                      const Text('Pemeriksaan saat cucian masih lama.', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                      const Text('Pemeriksaan saat cucian masih berjalan lama (120 detik / 2 menit).', style: TextStyle(fontSize: 11, color: Colors.grey)),
                       const SizedBox(height: 8),
                       TextField(
                         controller: _intervalRunningHighCtrl,
                         keyboardType: TextInputType.number,
                         decoration: const InputDecoration(
-                          hintText: '300',
+                          hintText: '120',
                           border: OutlineInputBorder(),
                           suffixText: 'detik',
                         ),
@@ -998,15 +1000,15 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('Running (Sisa 4-8 Menit)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                      const Text('Tahap 4 Fase B & C: Running (<= 8 Menit)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                       const SizedBox(height: 4),
-                      const Text('Pemeriksaan cepat saat hampir selesai.', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                      const Text('Pengawasan akhir 4-8 mnt & menit kritis <= 3 mnt (30 detik).', style: TextStyle(fontSize: 11, color: Colors.grey)),
                       const SizedBox(height: 8),
                       TextField(
                         controller: _intervalRunningLowCtrl,
                         keyboardType: TextInputType.number,
                         decoration: const InputDecoration(
-                          hintText: '120',
+                          hintText: '30',
                           border: OutlineInputBorder(),
                           suffixText: 'detik',
                         ),

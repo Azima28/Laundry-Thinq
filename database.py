@@ -207,6 +207,40 @@ def init_db():
             FOREIGN KEY (order_id) REFERENCES orders (id)
         )
     ''')
+    # Stock update and restock history logs
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS stock_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_id INTEGER NOT NULL,
+            item_name TEXT NOT NULL,
+            previous_stock INTEGER NOT NULL DEFAULT 0,
+            added_amount INTEGER NOT NULL DEFAULT 0,
+            new_stock INTEGER NOT NULL DEFAULT 0,
+            user_id INTEGER,
+            user_name TEXT,
+            type TEXT NOT NULL DEFAULT 'restock',
+            notes TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (item_id) REFERENCES transactions (id)
+        )
+    ''')
+    # Order drafts / held carts table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS order_drafts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            customer_name TEXT NOT NULL,
+            customer_phone TEXT,
+            total_amount INTEGER NOT NULL DEFAULT 0,
+            items_count INTEGER NOT NULL DEFAULT 0,
+            quantities_json TEXT NOT NULL,
+            cart_order_json TEXT NOT NULL,
+            notes_json TEXT NOT NULL,
+            tub_notes_json TEXT NOT NULL,
+            user_id INTEGER,
+            user_name TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
     # Add source column to existing tables if not present
     try:
         cursor.execute("ALTER TABLE usage_logs ADD COLUMN source TEXT DEFAULT 'customer'")
@@ -283,6 +317,22 @@ def init_db():
         conn.commit()
     except sqlite3.OperationalError:
         pass
+
+    # Create coupon_transfer_logs table if not present (audit trail for coupon transfers)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS coupon_transfer_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            from_customer_id INTEGER NOT NULL,
+            from_customer_name TEXT NOT NULL,
+            to_customer_id INTEGER NOT NULL,
+            to_customer_name TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            admin_username TEXT,
+            ip_address TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    conn.commit()
 
     conn.close()
     print(f"[DB] Database initialized at {DB_PATH}")
@@ -1216,6 +1266,156 @@ def get_all_active_users():
     except Exception as e:
         print(f"[Auth] Error getting users: {e}")
         return []
+
+def verify_and_get_admin(password):
+    """Verify admin password and return admin user dict if valid."""
+    if not password:
+        return None
+    try:
+        conn = get_db_connection(row_factory=True)
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM users WHERE role = 'admin' AND is_active = 1")
+        admins = cursor.fetchall()
+        for admin in admins:
+            stored_pwd = admin["password"]
+            is_valid, needs_upgrade = verify_password(stored_pwd, password)
+            if is_valid:
+                if needs_upgrade:
+                    try:
+                        new_hash = hash_password(password)
+                        cursor.execute("UPDATE users SET password = ? WHERE id = ?", (new_hash, admin["id"]))
+                        conn.commit()
+                    except Exception:
+                        pass
+                admin_dict = dict(admin)
+                conn.close()
+                return admin_dict
+        conn.close()
+        return None
+    except Exception as e:
+        print(f"[Auth] Error verifying admin password: {e}")
+        return None
+
+def transfer_customer_coupons_backend(from_customer_id, to_customer_id, amount, password, ip_address=None):
+    """Secure atomic transfer of customer coupons with backend admin authentication and audit logging.
+
+    Returns:
+        tuple: (success: bool, message: str, result_dict: dict or None)
+    """
+    if not password or not str(password).strip():
+        return False, "Password otorisasi admin wajib dimasukkan.", None
+
+    admin_user = verify_and_get_admin(str(password).strip())
+    if not admin_user:
+        return False, "Password admin salah atau otorisasi ditolak.", None
+
+    try:
+        from_id = int(from_customer_id)
+        to_id = int(to_customer_id)
+        amt = int(amount)
+    except (ValueError, TypeError):
+        return False, "Parameter transfer kupon tidak valid.", None
+
+    if from_id == to_id:
+        return False, "Pelanggan sumber dan tujuan tidak boleh sama.", None
+
+    if amt <= 0:
+        return False, "Jumlah kupon yang ditransfer harus minimal 1.", None
+
+    conn = get_db_connection(row_factory=True)
+    cursor = conn.cursor()
+    try:
+        cursor.execute("BEGIN IMMEDIATE")
+
+        # 1. Ambil data pelanggan sumber
+        cursor.execute("SELECT id, name, wash_count_active FROM customers WHERE id = ?", (from_id,))
+        from_row = cursor.fetchone()
+        if not from_row:
+            conn.rollback()
+            conn.close()
+            return False, "Data pelanggan sumber tidak ditemukan.", None
+
+        # 2. Ambil data pelanggan tujuan
+        cursor.execute("SELECT id, name, wash_count_active FROM customers WHERE id = ?", (to_id,))
+        to_row = cursor.fetchone()
+        if not to_row:
+            conn.rollback()
+            conn.close()
+            return False, "Data pelanggan tujuan tidak ditemukan.", None
+
+        from_name = decrypt_val(from_row["name"])
+        to_name = decrypt_val(to_row["name"])
+
+        from_active = int(from_row["wash_count_active"] or 0)
+        to_active = int(to_row["wash_count_active"] or 0)
+
+        if from_active < amt:
+            conn.rollback()
+            conn.close()
+            return False, f"Kupon {from_name} tidak mencukupi (Tersedia: {from_active}, Ingin transfer: {amt}).", None
+
+        new_from_active = from_active - amt
+        new_to_active = to_active + amt
+
+        cursor.execute("UPDATE customers SET wash_count_active = ? WHERE id = ?", (new_from_active, from_id))
+        cursor.execute("UPDATE customers SET wash_count_active = ? WHERE id = ?", (new_to_active, to_id))
+
+        # 3. Catat audit trail ke coupon_transfer_logs
+        admin_uname = admin_user.get("username", "admin")
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cursor.execute('''
+            INSERT INTO coupon_transfer_logs
+            (from_customer_id, from_customer_name, to_customer_id, to_customer_name, amount, admin_username, ip_address, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            from_id,
+            from_name,
+            to_id,
+            to_name,
+            amt,
+            admin_uname,
+            ip_address or "127.0.0.1",
+            now_str
+        ))
+
+        # 4. Catat juga ke usage_logs sebagai log aksi
+        try:
+            cursor.execute('''
+                INSERT INTO usage_logs (entity_id, short_name, action, source, timestamp)
+                VALUES (?, ?, ?, ?, ?)
+            ''', (
+                f"coupon.transfer.{from_id}_{to_id}",
+                f"Transfer Kupon #{amt}",
+                f"{from_name} -> {to_name} (Oleh: {admin_uname})",
+                "admin",
+                now_str
+            ))
+        except Exception:
+            pass
+
+        conn.commit()
+        conn.close()
+
+        print(f"[Coupon] Transferred {amt} coupons from {from_name} (#{from_id}) to {to_name} (#{to_id}) authorized by {admin_uname}")
+
+        return True, "Transfer kupon berhasil.", {
+            "from_id": from_id,
+            "to_id": to_id,
+            "from_name": from_name,
+            "to_name": to_name,
+            "amount": amt,
+            "from_remaining": new_from_active,
+            "to_new_balance": new_to_active,
+            "authorized_by": admin_uname
+        }
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conn.close()
+        print(f"[Coupon] Error executing coupon transfer: {e}")
+        return False, f"Gagal mengeksekusi transfer di database: {e}", None
 
 # ----------------------
 # SERVER-SIDE ORDERS & PRICING ENGINE

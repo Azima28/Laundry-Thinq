@@ -2,7 +2,6 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../database/models/database_helper.dart';
-import '../database/models/order_model.dart';
 import 'midtrans_service.dart';
 import '../utils/globals.dart';
 

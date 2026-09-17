@@ -102,10 +102,11 @@ class TubNoteHelper {
       final name = it.itemName.toLowerCase();
       final itemMType = (it.machineType ?? '').toLowerCase();
       if (mType == 'cuci') {
-        return itemMType == 'cuci' || name.contains('cuci') || name.contains('wash');
+        return itemMType == 'cuci' || itemMType == 'paket_cuci_kering' || name.contains('cuci') || name.contains('wash');
       } else if (mType == 'pengering' || mType == 'kering') {
         return itemMType == 'pengering' ||
             itemMType == 'kering' ||
+            itemMType == 'paket_cuci_kering' ||
             name.contains('kering') ||
             name.contains('pengering') ||
             name.contains('dry');

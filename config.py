@@ -107,6 +107,8 @@ PERINTAH_HIDUP = _config.get("perintah_hidup", "on")
 PERINTAH_MATI = _config.get("perintah_mati", "off")
 
 HOST = _config.get("host", "0.0.0.0")
+if HOST in ("127.0.0.1", "localhost", ""):
+    HOST = "0.0.0.0"  # Allow LAN & Cashier PC connections
 LOCAL_ADDRESS = _config.get("local_address", "")
 DASHBOARD_PORT = _config.get("dashboard_port", 5000)
 API_PORT = _config.get("api_port", 5001)

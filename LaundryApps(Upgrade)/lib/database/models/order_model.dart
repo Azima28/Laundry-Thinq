@@ -8,6 +8,7 @@ class OrderItem {
   final int price;
   final String? note;
   final String? machineType;
+  final bool earnLoyalty;
 
   OrderItem({
     this.id,
@@ -17,6 +18,7 @@ class OrderItem {
     required this.price,
     this.note,
     this.machineType,
+    this.earnLoyalty = true,
   });
 
   Map<String, dynamic> toMap() {
@@ -27,6 +29,7 @@ class OrderItem {
       'quantity': quantity,
       'price': price,
       'note': note != null ? DbEncryptionHelper.encrypt(note!) : null,
+      'earn_loyalty': earnLoyalty ? 1 : 0,
     };
   }
 
@@ -39,6 +42,31 @@ class OrderItem {
       price: map['price'],
       note: map['note'] != null ? DbEncryptionHelper.decrypt(map['note']) : null,
       machineType: map['machine_type'],
+      earnLoyalty: map['earn_loyalty'] != null
+          ? (map['earn_loyalty'] == 1 || map['earn_loyalty'] == true)
+          : (map['item_earn_loyalty'] == null ? true : (map['item_earn_loyalty'] == 1 || map['item_earn_loyalty'] == true)),
+    );
+  }
+
+  OrderItem copyWith({
+    int? id,
+    int? itemId,
+    String? itemName,
+    int? quantity,
+    int? price,
+    String? note,
+    String? machineType,
+    bool? earnLoyalty,
+  }) {
+    return OrderItem(
+      id: id ?? this.id,
+      itemId: itemId ?? this.itemId,
+      itemName: itemName ?? this.itemName,
+      quantity: quantity ?? this.quantity,
+      price: price ?? this.price,
+      note: note ?? this.note,
+      machineType: machineType ?? this.machineType,
+      earnLoyalty: earnLoyalty ?? this.earnLoyalty,
     );
   }
 }

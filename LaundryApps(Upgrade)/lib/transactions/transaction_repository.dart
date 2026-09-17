@@ -109,17 +109,55 @@ class TransactionRepository {
     }
   }
 
-  Future<bool> increaseStock(int id, int quantity) async {
+  Future<bool> increaseStock(
+    int id,
+    int quantity, {
+    int? userId,
+    String? userName,
+    String? notes,
+    String? type = 'restock',
+  }) async {
     try {
+      final transaction = await getTransaction(id);
+      final int previousStock = transaction?.stock ?? 0;
+      final int newStock = previousStock + quantity;
+      final String itemName = transaction?.nama ?? 'Barang #$id';
+
       final db = await _databaseHelper.database;
       final rowsAffected = await db.rawUpdate(
         'UPDATE transactions SET stock = stock + ? WHERE id = ?',
         [quantity, id],
       );
-      return rowsAffected > 0;
+
+      if (rowsAffected > 0) {
+        final now = DateTime.now().toIso8601String();
+        await _databaseHelper.insertStockLog({
+          'item_id': id,
+          'item_name': itemName,
+          'previous_stock': previousStock,
+          'added_amount': quantity,
+          'new_stock': newStock,
+          'user_id': userId,
+          'user_name': userName ?? (userId != null ? 'Kasir #$userId' : 'Kasir / Staff'),
+          'type': type ?? 'restock',
+          'notes': notes ?? 'Restock Manual Inventaris',
+          'created_at': now,
+        });
+        return true;
+      }
+      return false;
     } catch (e) {
       print('Error increasing stock: $e');
       return false;
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> getStockLogsByDate(String dateStr, {int? userId}) async {
+    try {
+      return await _databaseHelper.getStockLogsByDate(dateStr, userId: userId);
+    } catch (e) {
+      print('Error getting stock logs: $e');
+      return [];
     }
   }
 }

@@ -22,6 +22,7 @@ class MachineStatusService {
   final Set<String> _processingOrderKeys = {};
   final Set<String> _failedOrderKeys = {};
   final Map<String, int> _bookingPriorityEndEpochs = {};
+  String _lastLoggedActiveState = '';
 
   void setBookingPriority(String machineName, {int durationSeconds = 300}) {
     final norm = machineName.toLowerCase().replaceAll(' ', '_');
@@ -68,6 +69,19 @@ class MachineStatusService {
     return '$m:${s.toString().padLeft(2, '0')}';
   }
 
+  bool _isWasherKey(String key, [dynamic entry]) {
+    final k = key.toLowerCase();
+    if (k.contains('cuci') || k.contains('wash')) return true;
+    if (entry is Map) {
+      final mKey = (entry['key'] ?? '').toString().toLowerCase();
+      final mName = (entry['name'] ?? '').toString().toLowerCase();
+      if (mKey == 'cuci' || mName.contains('cuci') || mName.contains('wash')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   int? _parseRemainSeconds(String remainStr) {
     if (remainStr.isEmpty || remainStr == '--:--' || !remainStr.contains(':')) return null;
     final parts = remainStr.split(':');
@@ -82,6 +96,10 @@ class MachineStatusService {
   }
 
   void _syncTargetEndEpoch(String key, String remainStr) {
+    if (_isWasherKey(key)) {
+      _targetEndEpochs.remove(key);
+      return;
+    }
     final sec = _parseRemainSeconds(remainStr);
     if (sec != null && sec > 0) {
       final now = DateTime.now().millisecondsSinceEpoch;
@@ -200,6 +218,7 @@ class MachineStatusService {
   bool get waOk => _waOk;
   int get thinqDeviceCount => _thinqDeviceCount;
   int get bardiDeviceCount => _bardiDeviceCount;
+  String get baseUrl => _baseUrl;
   String get dashboardUrl => _dashboardUrl;
 
   bool isActivating(int machineId) => _activatingIds.contains(machineId);
@@ -273,7 +292,7 @@ class MachineStatusService {
     _states['sensor.$underscoreName'] = newEntry;
     _states['sensor.$spaceName'] = newEntry;
 
-    if (newEntry['remain_time'] != null) {
+    if (newEntry['remain_time'] != null && !_isWasherKey(machineName, newEntry)) {
       final rem = newEntry['remain_time'].toString();
       _syncTargetEndEpoch(machineName, rem);
       _syncTargetEndEpoch(underscoreName, rem);
@@ -347,19 +366,39 @@ class MachineStatusService {
         _states.clear();
         data.forEach((k, v) {
           _states[k] = v;
-          if (v is Map && v['remain_time'] != null) {
+          final bool isWasher = _isWasherKey(k, v);
+          if (isWasher) {
+            _targetEndEpochs.remove(k);
+          } else if (v is Map && v['remain_time'] != null) {
             _syncTargetEndEpoch(k, v['remain_time'].toString());
           }
           if (k.startsWith('sensor.')) {
             final rawKey = k.replaceFirst('sensor.', '');
             _states[rawKey] = v;
-            if (v is Map && v['remain_time'] != null) {
+            if (isWasher) {
+              _targetEndEpochs.remove(rawKey);
+            } else if (v is Map && v['remain_time'] != null) {
               _syncTargetEndEpoch(rawKey, v['remain_time'].toString());
             }
           }
         });
         _lastFetchFailed = false;
         _hasFetchedOnce = true;
+        if (kDebugMode) {
+          final active = data.entries
+              .where((e) => (e.value is Map) && (e.value['state'] == 'Running' || (e.value['run_state'] != 'Idle' && e.value['run_state'] != 'Ready' && e.value['run_state'] != '-')))
+              .map((e) => '${e.key}: ${e.value['run_state']} (${e.value['remain_time']})')
+              .toList();
+          if (active.isNotEmpty) {
+            final activeStr = active.join(" | ");
+            if (activeStr != _lastLoggedActiveState) {
+              _lastLoggedActiveState = activeStr;
+              debugPrint('[MachineStatusService] Live Update -> $activeStr');
+            }
+          } else {
+            _lastLoggedActiveState = '';
+          }
+        }
       } else {
         _lastFetchFailed = true;
       }
@@ -834,6 +873,45 @@ class MachineStatusService {
           .timeout(const Duration(seconds: 8));
 
       return _safeJsonDecode(resp.body, statusCode: resp.statusCode);
+    } catch (e) {
+      return {'success': false, 'error': _formatFriendlyError(e)};
+    }
+  }
+
+  /// Transfer customer coupons securely via backend validation
+  Future<Map<String, dynamic>> transferCustomerCouponsBackend({
+    required int fromCustomerId,
+    required int toCustomerId,
+    required int amount,
+    required String password,
+  }) async {
+    try {
+      final uri = Uri.parse('$_dashboardUrl/api/coupons/transfer');
+      final resp = await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: json.encode({
+              'from_customer_id': fromCustomerId,
+              'to_customer_id': toCustomerId,
+              'amount': amount,
+              'password': password,
+            }),
+          )
+          .timeout(const Duration(seconds: 8));
+
+      final data = _safeJsonDecode(resp.body, statusCode: resp.statusCode);
+      if (resp.statusCode == 200 && data['success'] == true) {
+        return {
+          'success': true,
+          'message': data['message'] ?? 'Transfer kupon berhasil.',
+          'data': data['data'],
+        };
+      }
+      return {
+        'success': false,
+        'error': data['error'] ?? 'Gagal memproses transfer kupon (Kode: ${resp.statusCode}).',
+      };
     } catch (e) {
       return {'success': false, 'error': _formatFriendlyError(e)};
     }

@@ -2,7 +2,7 @@
 ; Standard Windows Installer Generator
 
 #define MyAppName "Smart Laundry POS"
-#define MyAppVersion "2.4.9"
+#define MyAppVersion "2.7.1"
 #define MyAppPublisher "Smart Laundry Team"
 #define MyAppURL "https://smartlaundry.local"
 #define MyAppExeName "flutter_application_1.exe"
@@ -44,7 +44,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; Flutter Desktop Release Files (installed directly in {app})
 Source: "LaundryApps(Upgrade)\build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Python Backend Executable
-Source: "main.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist\main.exe"; DestDir: "{app}"; DestName: "main.exe"; Flags: ignoreversion
 ; WhatsApp Web Node.js Service (Clean code only: excludes non-runtime definitions & docs to maximize install speed)
 Source: "wa_service\*"; DestDir: "{app}\wa_service"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "node_modules\.cache\*,*.log,.wwebjs_auth\*,*.bak,*.d.ts,*.md,*.map,*.tsbuildinfo,*.tgz"
 ; Configuration & Tuya Smartplug Defaults

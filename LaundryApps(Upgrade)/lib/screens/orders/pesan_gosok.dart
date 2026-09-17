@@ -57,12 +57,17 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
   Timer? _qrisTimer;
   String _midtransServerKey = '';
 
+  // Print & WhatsApp Receipt Preference Options
+  bool _shouldPrintReceipt = true;
+  bool _shouldSendWa = true;
+
   @override
   void initState() {
     super.initState();
     _loadItems();
     _loadCustomers();
     _loadPaymentCredentials();
+    _loadDistributionPreferences();
 
     _searchProductController.addListener(_filterProducts);
 
@@ -98,6 +103,32 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
           _midtransServerKey = prefs.getString('midtrans_server_key') ?? '';
         });
       }
+    } catch (_) {}
+  }
+
+  Future<void> _loadDistributionPreferences() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (mounted) {
+        setState(() {
+          _shouldPrintReceipt = prefs.getBool('pos_auto_print_receipt') ?? true;
+          _shouldSendWa = prefs.getBool('pos_auto_send_wa') ?? true;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _savePrintPreference(bool value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pos_auto_print_receipt', value);
+    } catch (_) {}
+  }
+
+  Future<void> _saveWaPreference(bool value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pos_auto_send_wa', value);
     } catch (_) {}
   }
 
@@ -337,6 +368,7 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
               children: [
                 TextField(
                   controller: searchController,
+                  autofocus: true,
                   decoration: StyleConstants.inputDecoration('Cari Nama Pelanggan atau No. WA...', Icons.search_rounded),
                   onChanged: (val) {
                     setModalState(() {
@@ -433,11 +465,31 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
               elevation: 0,
             ),
-            onPressed: () {
-              if (nameCtrl.text.trim().isEmpty) {
-                ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Nama wajib diisi')));
+            onPressed: () async {
+              final trimmedName = nameCtrl.text.trim();
+              if (trimmedName.isEmpty) {
+                ScaffoldMessenger.of(ctx).showSnackBar(
+                  const SnackBar(content: Text('Nama pelanggan wajib diisi'), backgroundColor: Colors.red),
+                );
                 return;
               }
+
+              // Cek duplikasi nama pelanggan (case-insensitive)
+              final isDuplicate = await _databaseHelper.checkIfCustomerNameExists(trimmedName);
+              if (isDuplicate) {
+                if (ctx.mounted) {
+                  ScaffoldMessenger.of(ctx).showSnackBar(
+                    SnackBar(
+                      content: Text('Nama "$trimmedName" sudah terdaftar! Pilih dari daftar atau beri pembeda (misal: "$trimmedName 2").'),
+                      backgroundColor: Colors.red.shade700,
+                      behavior: SnackBarBehavior.floating,
+                      duration: const Duration(seconds: 4),
+                    ),
+                  );
+                }
+                return;
+              }
+
               Navigator.pop(ctx, true);
             },
             child: const Text('Simpan Data', style: TextStyle(fontWeight: FontWeight.bold)),
@@ -561,8 +613,10 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
       final orderId = await _databaseHelper.insertOrder(order);
       final finalOrder = order.copyWith(id: orderId);
 
-      // Send WhatsApp Receipt
-      _sendWaReceipt(finalOrder, paymentMethodName, paidAmount);
+      // Send WhatsApp Receipt if option enabled
+      if (_shouldSendWa) {
+        _sendWaReceipt(finalOrder, paymentMethodName, paidAmount);
+      }
 
       if (mounted) {
         Navigator.of(context).pushReplacement(
@@ -572,6 +626,7 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
               isPaid: isPaidFlag,
               paymentMethod: paymentMethodName,
               paidAmount: paidAmount,
+              autoPrint: _shouldPrintReceipt,
             ),
           ),
         );
@@ -1760,6 +1815,10 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
               ),
             ],
           ),
+          const SizedBox(height: 10),
+
+          // Checklist Opsi Cetak Struk
+          _buildPrintReceiptToggle(),
           const SizedBox(height: 12),
 
           // --- CASH WORKBENCH ---
@@ -1871,7 +1930,13 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                         const Icon(Icons.check_circle_rounded, size: 18),
                         const SizedBox(width: 8),
                         Text(
-                          total == 0 ? 'SELESAIKAN ORDER (RP 0)' : 'BAYAR LUNAS & CETAK STRUK (ENTER)',
+                          total == 0
+                              ? 'SELESAIKAN ORDER (RP 0)'
+                              : (_shouldPrintReceipt
+                                  ? 'BAYAR LUNAS & CETAK STRUK (ENTER)'
+                                  : (_shouldSendWa
+                                      ? 'BAYAR LUNAS & KIRIM WA (ENTER)'
+                                      : 'BAYAR LUNAS & SELESAIKAN (ENTER)')),
                           style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 13, letterSpacing: 0.3),
                         ),
                       ],
@@ -2001,7 +2066,12 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                   padding: const EdgeInsets.symmetric(vertical: 12),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                 ),
-                child: const Text('KONFIRMASI BAYAR DP', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5)),
+                child: Text(
+                  _shouldPrintReceipt
+                      ? 'KONFIRMASI BAYAR DP & CETAK'
+                      : (_shouldSendWa ? 'KONFIRMASI BAYAR DP & WA' : 'KONFIRMASI BAYAR DP'),
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
+                ),
               ),
             ] else ...[
               ElevatedButton(
@@ -2012,12 +2082,209 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                   padding: const EdgeInsets.symmetric(vertical: 12),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                 ),
-                child: const Text('SIMPAN NOTA PIUTANG (TEMPO)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5)),
+                child: Text(
+                  _shouldPrintReceipt
+                      ? 'SIMPAN NOTA PIUTANG & CETAK'
+                      : (_shouldSendWa ? 'SIMPAN NOTA PIUTANG & WA' : 'SIMPAN NOTA PIUTANG (TEMPO)'),
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
+                ),
               ),
             ],
           ],
         ],
       ),
+    );
+  }
+
+  Widget _buildPrintReceiptToggle() {
+    return Row(
+      children: [
+        // Tile 1: Cetak Struk Fisik
+        Expanded(
+          child: Container(
+            decoration: BoxDecoration(
+              color: _shouldPrintReceipt ? const Color(0xFFF0FDF4) : Colors.white,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: _shouldPrintReceipt ? const Color(0xFF86EFAC) : StyleConstants.borderLight,
+                width: 1.2,
+              ),
+            ),
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: () {
+                  final newVal = !_shouldPrintReceipt;
+                  setState(() => _shouldPrintReceipt = newVal);
+                  _savePrintPreference(newVal);
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: Checkbox(
+                          value: _shouldPrintReceipt,
+                          activeColor: StyleConstants.successColor,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+                          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          visualDensity: VisualDensity.compact,
+                          onChanged: (val) {
+                            final newVal = val ?? true;
+                            setState(() => _shouldPrintReceipt = newVal);
+                            _savePrintPreference(newVal);
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Icon(
+                        _shouldPrintReceipt ? Icons.print_rounded : Icons.print_disabled_rounded,
+                        size: 18,
+                        color: _shouldPrintReceipt ? StyleConstants.successColor : StyleConstants.textMuted,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Row(
+                              children: [
+                                const Text(
+                                  'Cetak Struk',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w800,
+                                    color: StyleConstants.textHeading,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  _shouldPrintReceipt ? 'ON' : 'OFF',
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.w900,
+                                    color: _shouldPrintReceipt ? const Color(0xFF15803D) : StyleConstants.textMuted,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            Text(
+                              _shouldPrintReceipt ? 'Printer Thermal' : 'Lewati cetak',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: _shouldPrintReceipt ? const Color(0xFF166534) : StyleConstants.textMuted,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+
+        const SizedBox(width: 8),
+
+        // Tile 2: Kirim WhatsApp Nota
+        Expanded(
+          child: Container(
+            decoration: BoxDecoration(
+              color: _shouldSendWa ? const Color(0xFFF0FDF4) : Colors.white,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: _shouldSendWa ? const Color(0xFF86EFAC) : StyleConstants.borderLight,
+                width: 1.2,
+              ),
+            ),
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: () {
+                  final newVal = !_shouldSendWa;
+                  setState(() => _shouldSendWa = newVal);
+                  _saveWaPreference(newVal);
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: Checkbox(
+                          value: _shouldSendWa,
+                          activeColor: const Color(0xFF25D366),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+                          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          visualDensity: VisualDensity.compact,
+                          onChanged: (val) {
+                            final newVal = val ?? true;
+                            setState(() => _shouldSendWa = newVal);
+                            _saveWaPreference(newVal);
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Icon(
+                        _shouldSendWa ? Icons.phone_android_rounded : Icons.phonelink_erase_rounded,
+                        size: 18,
+                        color: _shouldSendWa ? const Color(0xFF16A34A) : StyleConstants.textMuted,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Row(
+                              children: [
+                                const Text(
+                                  'Kirim WA',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w800,
+                                    color: StyleConstants.textHeading,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  _shouldSendWa ? 'ON' : 'OFF',
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.w900,
+                                    color: _shouldSendWa ? const Color(0xFF15803D) : StyleConstants.textMuted,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            Text(
+                              _shouldSendWa ? 'Kirim ke HP' : 'Lewati kirim WA',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: _shouldSendWa ? const Color(0xFF166534) : StyleConstants.textMuted,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 

@@ -10,7 +10,14 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        'torch', 'torchvision', 'torchaudio', 'transformers', 'tensorflow', 'tensorboard',
+        'scipy', 'sklearn', 'pandas', 'matplotlib', 'PIL', 'Pillow', 'cv2', 'IPython',
+        'jupyter', 'jedi', 'pytest', 'spacy', 'thinc', 'datasets', 'boto3', 'botocore',
+        'google', 'grpc', 'onnxruntime', 'numba', 'llvmlite', 'pyarrow', 'pyvista',
+        'vtk', 'trame', 'trame_client', 'trame_server', 'cadquery', 'casadi', 'ezdxf',
+        'playwright', 'sympy', 'yfinance', 'tkinter', 'unittest'
+    ],
     noarchive=False,
     optimize=0,
 )

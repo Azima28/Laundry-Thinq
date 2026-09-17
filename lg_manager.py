@@ -9,7 +9,7 @@ import uuid
 import base64
 from wideq.core_async import ClientAsync
 from wideq.factory import get_lge_device
-from config import MONITORING_INTERVAL, CONFIG_JSON_PATH, get_base_path
+from config import MONITORING_INTERVAL, CONFIG_JSON_PATH, get_base_path, resolve_appdata_file
 import database
 from sse_manager import broadcast, latest_state
 
@@ -41,6 +41,80 @@ def _get_customer_name(target_name):
 discovered_devices = []
 discovered_devices_lock = threading.Lock()
 pat_devices_cache = None
+_last_scan_attempt_time = 0
+LG_CACHE_FILE = resolve_appdata_file("thinq_devices_cache.json")
+
+class PatDeviceInfo:
+    def __init__(self, dev_id, name, device_type):
+        self.id = dev_id
+        self.name = name
+        self.deviceType = device_type
+
+def _load_cached_pat_devices():
+    """Load discovered ThinQ devices from persistent JSON cache or database fallback."""
+    global pat_devices_cache, discovered_devices
+    if pat_devices_cache:
+        return pat_devices_cache
+    if os.path.exists(LG_CACHE_FILE):
+        try:
+            with open(LG_CACHE_FILE, "r", encoding="utf-8") as f:
+                cached_data = json.load(f)
+            if isinstance(cached_data, list) and cached_data:
+                loaded = []
+                for d in cached_data:
+                    loaded.append(PatDeviceInfo(
+                        dev_id=d.get("deviceId") or d.get("id"),
+                        name=d.get("alias") or d.get("name") or "LG_Device",
+                        device_type=d.get("deviceType")
+                    ))
+                pat_devices_cache = loaded
+                with discovered_devices_lock:
+                    discovered_devices = [d.name.replace(' ', '_') for d in pat_devices_cache]
+                print(f"[LG PAT] Loaded {len(pat_devices_cache)} devices from persistent cache: {discovered_devices}")
+                return pat_devices_cache
+        except Exception as e:
+            print(f"[LG PAT] Error loading device cache: {e}")
+
+    # Fallback to database registered machines if cache file not yet present
+    try:
+        db_m = database.get_all_machines()
+        washers = [m for m in db_m if m.get("machine_type") == "cuci" or (m.get("url") and "cuci" in m.get("url", "").lower())]
+        if washers:
+            loaded = [
+                PatDeviceInfo(
+                    dev_id=w.get("url"),
+                    name=w.get("url"),
+                    device_type="WASHER"
+                )
+                for w in washers
+            ]
+            pat_devices_cache = loaded
+            with discovered_devices_lock:
+                discovered_devices = [d.name.replace(' ', '_') for d in pat_devices_cache]
+            print(f"[LG PAT] Initialized {len(pat_devices_cache)} devices from database: {discovered_devices}")
+            return pat_devices_cache
+    except Exception as e:
+        print(f"[LG PAT] Error loading fallback devices from DB: {e}")
+
+    return []
+
+def _save_cached_pat_devices(devices_list):
+    """Save discovered ThinQ devices to persistent JSON cache."""
+    if not devices_list:
+        return
+    try:
+        data = []
+        for d in devices_list:
+            data.append({
+                "deviceId": d.id,
+                "alias": d.name,
+                "deviceType": d.deviceType
+            })
+        with open(LG_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        print(f"[LG PAT] Saved {len(data)} devices to persistent cache.")
+    except Exception as e:
+        print(f"[LG PAT] Error saving device cache: {e}")
 
 # Completion tracker - stores state transitions to log only once per cycle
 # Format: { "machine_name": { "last_log": timestamp, "was_completed": bool } }
@@ -61,7 +135,7 @@ def set_next_poll_time(entity_id, delay_seconds):
 
 # ThinQ degradation / auto-bypass tracking
 consecutive_failures = 0
-MAX_FAILURES_BEFORE_DEGRADED = 3
+MAX_FAILURES_BEFORE_DEGRADED = 10
 thinq_degraded = False
 
 def register_success():
@@ -79,12 +153,12 @@ def register_failure():
 
 def auto_register_machines(devices_info):
     """Automatically register discovered ThinQ devices in sqlite database if not already present."""
-    import sqlite3
     from datetime import datetime
     try:
-        conn = sqlite3.connect("laundry.db")
+        import database
+        conn = database.get_db_connection()
         cursor = conn.cursor()
-        
+
         # Ensure machines table exists
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='machines'")
         if not cursor.fetchone():
@@ -94,7 +168,7 @@ def auto_register_machines(devices_info):
         # Fetch existing machines to check duplicates
         cursor.execute("SELECT url FROM machines")
         existing_urls = {row[0] for row in cursor.fetchall()}
-        
+
         has_new = False
         for dev in devices_info:
             target_name = dev.name.replace(' ', '_')
@@ -105,19 +179,19 @@ def auto_register_machines(devices_info):
                 key = 'cuci'
                 if any(x in dev_lower for x in ['dryer', 'pengering', 'dry', 'drying', 'pengeringan']):
                     key = 'pengering'
-                
+
                 created_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                
+
                 cursor.execute(
                     "INSERT INTO machines (name, url, key, created_at) VALUES (?, ?, ?, ?)",
                     (display_name, target_name, key, created_at)
                 )
                 print(f"[LG] Auto-registered new machine in DB: {display_name} ({target_name}, type: {key})")
                 has_new = True
-                
+
         if has_new:
             conn.commit()
-            
+
     except Exception as e:
         print(f"[LG] Error auto-registering machines: {e}")
     finally:
@@ -207,56 +281,78 @@ def reload_devices_from_db():
         print(f"[LG] Error reloading devices from DB: {e}")
 
 def discover_thinq_devices(force=False):
-    """Mengambil daftar perangkat ThinQ langsung dari LG API (on-demand)."""
-    global pat_devices_cache, discovered_devices
+    """Mengambil daftar perangkat ThinQ langsung dari LG API (on-demand / caching)."""
+    global pat_devices_cache, discovered_devices, _last_scan_attempt_time
+
+    # 1. Load from persistent cache first if in-memory cache is empty
+    if not pat_devices_cache:
+        _load_cached_pat_devices()
+
+    now = time.time()
+    # 2. Cooldown guard to avoid spamming LG API (especially on 401 rate limits)
+    cooldown = 86400 if pat_devices_cache else 120
+    if not force and (now - _last_scan_attempt_time) < cooldown:
+        res = []
+        if pat_devices_cache:
+            for d in pat_devices_cache:
+                res.append({
+                    "deviceId": d.id,
+                    "alias": d.name,
+                    "deviceType": d.deviceType
+                })
+        return res
+
     config = load_lg_config()
     pat_token = config.get("pat_token")
     country = config.get("country", "ID")
     if not pat_token:
         print("[LG PAT] discover_thinq_devices: No PAT token in config")
         return []
-        
-    if not pat_devices_cache or force:
+
+    _last_scan_attempt_time = now
+    try:
+        print("[LG PAT] Scanning devices from ThinQ API...")
+        headers = get_pat_headers(pat_token, country)
+        r_route = "https://api-kic.lgthinq.com"
         try:
-            print("[LG PAT] Scanning devices from ThinQ API...")
-            headers = get_pat_headers(pat_token, country)
-            r_route = "https://api-kic.lgthinq.com"
-            try:
-                route_headers = {
-                    "x-message-id": get_message_id(),
-                    "x-country": country,
-                    "x-service-phase": "OP",
-                    "x-api-key": "v6GFvkweNo7DK7yD3ylIZ9w52aKBU0eJ7wLXkSR3",
-                }
-                r_r = requests.get(f"{r_route}/route", headers=route_headers, timeout=5)
-                if r_r.status_code == 200:
-                    r_route = r_r.json().get("response", {}).get("apiServer", r_route)
-            except Exception as re:
-                print(f"[LG PAT] Route scan warning: {re}")
-                
-            r_devs = requests.get(f"{r_route}/devices", headers=headers, timeout=10)
-            if r_devs.status_code == 200:
-                devs_data = r_devs.json().get("response", [])
-                
-                class PatDeviceInfo:
-                    def __init__(self, dev_dict):
-                        self.id = dev_dict.get("deviceId")
-                        dev_info = dev_dict.get("deviceInfo", {})
-                        self.name = dev_info.get("alias") or dev_info.get("modelName") or "LG_Device"
-                        self.deviceType = dev_info.get("deviceType")
-                        
-                pat_devices_cache = [PatDeviceInfo(d) for d in devs_data]
-                auto_register_machines(pat_devices_cache)
-                register_success()
-                
-                with discovered_devices_lock:
-                    discovered_devices = [d.name.replace(' ', '_') for d in pat_devices_cache]
-                sync_triggers(discovered_devices)
-            else:
-                print(f"[LG PAT] Scan failed with code {r_devs.status_code}: {r_devs.text}")
-        except Exception as e:
-            print(f"[LG PAT] Exception during scan: {e}")
-            
+            route_headers = {
+                "x-message-id": get_message_id(),
+                "x-country": country,
+                "x-service-phase": "OP",
+                "x-api-key": "v6GFvkweNo7DK7yD3ylIZ9w52aKBU0eJ7wLXkSR3",
+            }
+            r_r = requests.get(f"{r_route}/route", headers=route_headers, timeout=5)
+            if r_r.status_code == 200:
+                r_route = r_r.json().get("response", {}).get("apiServer", r_route)
+        except Exception as re:
+            print(f"[LG PAT] Route scan warning: {re}")
+
+        r_devs = requests.get(f"{r_route}/devices", headers=headers, timeout=10)
+        if r_devs.status_code == 200:
+            devs_data = r_devs.json().get("response", [])
+            pat_devices_cache = [
+                PatDeviceInfo(
+                    dev_id=d.get("deviceId"),
+                    name=d.get("deviceInfo", {}).get("alias") or d.get("deviceInfo", {}).get("modelName") or "LG_Device",
+                    device_type=d.get("deviceInfo", {}).get("deviceType")
+                )
+                for d in devs_data
+            ]
+            _save_cached_pat_devices(pat_devices_cache)
+            auto_register_machines(pat_devices_cache)
+            register_success()
+
+            with discovered_devices_lock:
+                discovered_devices = [d.name.replace(' ', '_') for d in pat_devices_cache]
+            sync_triggers(discovered_devices)
+        else:
+            print(f"[LG PAT] Scan failed with code {r_devs.status_code}: {r_devs.text}")
+            # If scan failed, ensure we don't scan again for at least 120s
+            _last_scan_attempt_time = now
+    except Exception as e:
+        print(f"[LG PAT] Exception during scan: {e}")
+        _last_scan_attempt_time = now
+
     res = []
     if pat_devices_cache:
         for d in pat_devices_cache:
@@ -461,9 +557,12 @@ async def lg_polling_loop():
             except Exception as e:
                 print(f"[LG PAT] Route API warning: {e}")
             
-            # Load or Scan devices on start/request
+            # Load or Scan devices on start/request (with persistent cache fallback)
             if not pat_devices_cache:
-                discover_thinq_devices(force=True)
+                discover_thinq_devices(force=False)
+                if not pat_devices_cache:
+                    await asyncio.sleep(15)
+                    continue
             
             # Filter ThinQ devices based on database
             try:
@@ -474,24 +573,32 @@ async def lg_polling_loop():
                 print(f"[LG PAT] Error filtering registered machines: {db_err}")
                 devices_info = pat_devices_cache or []
             
+            # Stagger initial poll scheduling for discovered devices so they don't poll concurrently
+            for idx, dev in enumerate(devices_info):
+                t_name = dev.name.replace(' ', '_')
+                with per_machine_next_poll_lock:
+                    if t_name not in per_machine_next_poll:
+                        # Space devices 25 seconds apart
+                        per_machine_next_poll[t_name] = time.time() + (idx * 25)
+
             def poll_pat_device(dev):
                 global consecutive_failures, thinq_degraded
                 target_name = dev.name.replace(' ', '_')
                 current_time = time.time()
-                
+
                 # 1. Check if the machine is active / has active timer
                 try:
                     import machine_manager
                     status_ready = machine_manager.get_machine_status(target_name)
                 except Exception:
                     status_ready = "ready"
-                    
+
                 # 2. Smart adaptive polling: check if it's time to poll
                 with per_machine_next_poll_lock:
                     next_poll = per_machine_next_poll.get(target_name, 0)
                 if current_time < next_poll:
                     return
-                    
+
                 try:
                     req_headers = headers.copy()
                     req_headers["x-message-id"] = get_message_id()
@@ -499,16 +606,16 @@ async def lg_polling_loop():
                     if r_state.status_code == 200:
                         # Reset connectivity failures on successful API call
                         register_success()
-                        
+
                         state_resp = r_state.json().get("response", [{}])
                         state_data = state_resp[0] if isinstance(state_resp, list) and state_resp else {}
-                        
+
                         # Parse state and parameters
                         run_state_obj = state_data.get("runState", {})
                         current_state_val = run_state_obj.get("currentState") if isinstance(run_state_obj, dict) else str(run_state_obj)
                         if not current_state_val:
                                 current_state_val = "unknown"
-                        
+
                         raw_state_str = str(current_state_val).upper()
                         if raw_state_str in ["POWER_OFF", "POWEROFF", "OFF"]:
                             state = "Ready"
@@ -528,7 +635,7 @@ async def lg_polling_loop():
                         else:
                             state = "Ready"
                             run_state = current_state_val.capitalize()
-                            
+
                         timer_data = state_data.get("timer", {})
                         washer_data = state_data.get("washer", {})
                         dryer_data = state_data.get("dryer", {})
@@ -552,18 +659,18 @@ async def lg_polling_loop():
                             rem_m = int(state_data.get("remainMinute", 0) or state_data.get("remainTime", 0) or 0)
 
                         remain_time = f"{rem_h}:{rem_m:02d}" if (rem_h or rem_m) else "--:--"
-                        
+
                         if (remain_time == "--:--" or not remain_time) and state == "Running" and run_state != "Detecting":
                             fb_time, fb_sec = _get_fallback_remaining_time(target_name)
                             if fb_time:
                                 remain_time = fb_time
-                        
+
                         current_course = "-"
                         error_msg = "-"
-                        
+
                         is_run_completed = raw_state_str in ["END", "COMPLETE", "COMPLETED"]
                         completed_str = "1" if is_run_completed else "0"
-                        
+
                         with completion_tracker_lock:
                             tracker = completion_tracker.get(target_name, {"last_log": 0, "was_completed": False})
                             now = time.time()
@@ -574,24 +681,24 @@ async def lg_polling_loop():
                                     broadcast(f"ML_LOG|{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}|{target_name}")
                             tracker["was_completed"] = is_run_completed
                             completion_tracker[target_name] = tracker
-                            
+
                         output = f"{target_name}|{state}|{run_state}|{remain_time}|{current_course}|{error_msg}|{completed_str}"
-                        
+
                         cust_name = _get_customer_name(target_name)
                         if cust_name:
                             output = f"{output}|{cust_name}"
                         else:
                             output = f"{output}|-"
-                            
+
                         latest_state[target_name] = output
                         broadcast(output)
-                        
+
                         try:
                             import machine_manager
                             machine_manager.on_thinq_state_change(target_name, run_state, remain_time, is_run_completed)
                         except Exception as wa_err:
                             print(f"[LG PAT] WA notification error for {target_name}: {wa_err}")
-                            
+
                         # Calculate and set the next smart polling time
                         remain_minutes = 999
                         try:
@@ -600,57 +707,60 @@ async def lg_polling_loop():
                                 remain_minutes = int(parts[0]) * 60 + int(parts[1])
                         except:
                             pass
-                            
-                        # Load dynamic intervals from configuration
-                        cfg_idle = int(config.get("interval_idle", 300))
-                        cfg_booking = int(config.get("interval_booking", 180))
-                        cfg_run_high = int(config.get("interval_running_high", 300))
-                        cfg_run_low = int(config.get("interval_running_low", 120))
-                        
-                        # Calculate and set dynamic interval
+
+                        # Load dynamic intervals with quota safety minimums
+                        cfg_idle = max(180, int(config.get("interval_idle", 180)))        # Tahap 1: 3 menit (180s)
+                        cfg_booking = max(60, int(config.get("interval_booking", 120)))   # Tahap 2: 2 menit (120s)
+                        cfg_run_high = max(60, int(config.get("interval_running_high", 120))) # Tahap 4 Fase A: 2 menit (120s)
+                        cfg_run_low = int(config.get("interval_running_low", 30))         # Tahap 4 Fase B & C: 30 detik
+
+                        # Calculate and set dynamic interval based on the 5 lifecycle stages:
                         is_running = run_state not in ("Idle", "-", "", "Ready", "Standby", "Initial") and "OFFLINE" not in state
                         if "PAUSE" in raw_state_str or run_state.lower() == "pause":
-                            interval = 30  # Machine paused -> poll every 30s to quickly detect when resumed/unpaused!
+                            interval = 30  # Mesin Pause -> 30 detik
                         elif run_state == "Detecting" or raw_state_str == "DETECTING":
-                            interval = 15  # Active load weighing -> poll every 15s to get calculated wash time immediately!
+                            interval = 120  # Tahap 3: Menimbang beban (Detecting) -> 2 menit (120s)
                         elif is_running:
                             if "Offline" in run_state:
-                                interval = 30  # Mesin offline -> 30 detik
-                            elif remain_minutes <= 4:
-                                interval = 15  # Menit Kritis Akhir (<= 4 Menit) -> 15 detik
+                                interval = 30  # Mesin Offline -> 30 detik
+                            elif remain_minutes <= 3:
+                                interval = 30  # Tahap 4 Fase C: Menit Kritis Akhir (<= 3 Menit) -> 30 detik
                             elif remain_minutes <= 8:
-                                interval = 30  # Fase Pengawasan (4 s/d 8 Menit) -> 30 detik
+                                interval = 30  # Tahap 4 Fase B: Fase Pengawasan (4 s/d 8 Menit) -> 30 detik
                             else:
-                                interval = cfg_run_high  # Running > 8 minutes (e.g. 180s-300s)
+                                interval = cfg_run_high  # Tahap 4 Fase A: Running > 8 Menit -> 2 menit (120s)
                         elif run_state in ("Standby", "Initial") or raw_state_str in ["INITIAL", "INIT"]:
-                            interval = 60  # Initial / Standby state -> 1 menit (60 detik)
+                            interval = cfg_booking  # Tahap 2: Standby / Initial -> 2 menit (120s)
                         elif status_ready == "unready":
-                            interval = 60  # Booking window -> 60 detik
+                            interval = cfg_booking  # Tahap 2: Booking window (Baru Dipesan) -> 2 menit (120s)
                         else:
-                            interval = cfg_idle  # Idle / Off state -> 300s (5 menit)
+                            interval = cfg_idle  # Tahap 1: Idle / Off state -> 3 menit (180s)
 
                         with per_machine_next_poll_lock:
                             per_machine_next_poll[target_name] = current_time + interval
                         print(f"[SmartPoll PAT] Next poll for {target_name} in {interval}s (state={run_state}, remain={remain_time})")
                     else:
+                        is_rate_limit = r_state.status_code == 401 or "1314" in r_state.text or "Exceeded" in r_state.text
+                        # Exponential / long backoff on rate limit: 300s (5 min) to let hourly quota replenish
+                        backoff = 300 if is_rate_limit else 30
+                        if is_rate_limit:
+                            print(f"[LG PAT] Rate limit/quota reached on {target_name}, backing off {backoff}s (5 menit) to recover API quota...")
                         cust_name = _get_customer_name(target_name) or "-"
                         if not _update_running_machine_fallback(target_name, status_ready, cust_name):
-                            latest_state[target_name] = f"{target_name}|OFFLINE|-|-|-|-|-"
-                            broadcast(latest_state[target_name])
+                            if target_name not in latest_state:
+                                latest_state[target_name] = f"{target_name}|Ready|Idle|--:--|-|-|0|-"
+                                broadcast(latest_state[target_name])
                         with per_machine_next_poll_lock:
-                            per_machine_next_poll[target_name] = current_time + 30  # Retry offline machine in 30s
-                        register_failure()
+                            per_machine_next_poll[target_name] = current_time + backoff
                 except Exception as ex:
                     print(f"[LG PAT] Error polling {target_name}: {ex}")
-                    register_failure()
                     cust_name = _get_customer_name(target_name) or "-"
                     if not _update_running_machine_fallback(target_name, status_ready, cust_name):
-                        latest_state[target_name] = f"{target_name}|ERROR|-|-|-|-|-"
-                        broadcast(latest_state[target_name])
+                        if target_name not in latest_state:
+                            latest_state[target_name] = f"{target_name}|Ready|Idle|--:--|-|-|0|-"
+                            broadcast(latest_state[target_name])
                     with per_machine_next_poll_lock:
-                        per_machine_next_poll[target_name] = current_time + 30  # Retry offline machine in 30s
-                    with per_machine_next_poll_lock:
-                        per_machine_next_poll[target_name] = current_time + 15  # Retry offline machine in 15s
+                        per_machine_next_poll[target_name] = current_time + 30
             
             loop = asyncio.get_running_loop()
             tasks = [loop.run_in_executor(None, poll_pat_device, d) for d in devices_info]

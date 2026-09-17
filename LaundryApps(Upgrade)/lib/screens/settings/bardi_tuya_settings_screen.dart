@@ -3,6 +3,7 @@ import 'package:http/http.dart' as http;
 import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:laundry_apps/services/backend_services_manager.dart';
+import 'package:laundry_apps/services/machine_status_service.dart';
 
 class BardiTuyaSettingsScreen extends StatefulWidget {
   const BardiTuyaSettingsScreen({Key? key}) : super(key: key);
@@ -53,8 +54,9 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
   }
 
   Future<void> _loadBaseUrlAndStatus() async {
+    final baseUrl = MachineStatusService.instance.baseUrl;
     setState(() {
-      _apiBaseUrl = 'http://localhost:5001/';
+      _apiBaseUrl = baseUrl.endsWith('/') ? baseUrl : '$baseUrl/';
     });
     await _fetchCredentialsAndStatus();
     await _loadDryerMachines();

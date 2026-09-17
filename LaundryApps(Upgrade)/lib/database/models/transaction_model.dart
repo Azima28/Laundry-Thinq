@@ -17,6 +17,7 @@ class TransactionModel {
   final int? parentId;
   final bool isUsed;
   final int? durationDays;
+  final bool earnLoyalty;
   final DateTime createdAt;
 
   TransactionModel({
@@ -32,6 +33,7 @@ class TransactionModel {
     this.parentId,
     this.isUsed = false,
     this.durationDays,
+    this.earnLoyalty = true,
     required this.createdAt,
   });
 
@@ -49,6 +51,7 @@ class TransactionModel {
       'parent_id': parentId,
       'is_used': isUsed ? 1 : 0,
       'duration_days': durationDays,
+      'earn_loyalty': earnLoyalty ? 1 : 0,
       'created_at': createdAt.toIso8601String(),
     };
   }
@@ -67,6 +70,7 @@ class TransactionModel {
       parentId: map['parent_id'],
       isUsed: map['is_used'] == 1,
       durationDays: map['duration_days'],
+      earnLoyalty: map['earn_loyalty'] == null ? true : (map['earn_loyalty'] == 1 || map['earn_loyalty'] == true),
       createdAt: DateTime.parse(map['created_at']),
     );
   }
@@ -84,6 +88,7 @@ class TransactionModel {
     int? parentId,
     bool? isUsed,
     int? durationDays,
+    bool? earnLoyalty,
     DateTime? createdAt,
   }) {
     return TransactionModel(
@@ -99,6 +104,7 @@ class TransactionModel {
       parentId: parentId ?? this.parentId,
       isUsed: isUsed ?? this.isUsed,
       durationDays: durationDays ?? this.durationDays,
+      earnLoyalty: earnLoyalty ?? this.earnLoyalty,
       createdAt: createdAt ?? this.createdAt,
     );
   }

@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:intl/intl.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../database/models/transaction_model.dart';
@@ -40,26 +42,36 @@ class _PesanPageState extends State<PesanPage> {
   bool _isLoading = true;
   bool _isSubmitting = false;
 
+  // Draft Pesanan State & Cashier Profile
+  int _draftCount = 0;
+  int? _currentUserId;
+  String? _currentUserName;
+
   String _getTubNote(int itemId, int cycleIndex) {
     return _tubNotes['${itemId}_$cycleIndex'] ?? '';
   }
 
+  int get _paketCount => _allItems.where((it) {
+        final mType = (it.machineType ?? '').toLowerCase();
+        return mType == 'paket_cuci_kering';
+      }).length;
+
   int get _cuciCount => _allItems.where((it) {
         final mType = (it.machineType ?? '').toLowerCase();
         final name = it.nama.toLowerCase();
-        return mType == 'cuci' || name.contains('cuci') || name.contains('wash');
+        return (mType == 'cuci' || name.contains('cuci') || name.contains('wash')) && mType != 'paket_cuci_kering';
       }).length;
 
   int get _pengeringCount => _allItems.where((it) {
         final mType = (it.machineType ?? '').toLowerCase();
         final name = it.nama.toLowerCase();
-        return mType == 'pengering' || name.contains('kering') || name.contains('dry');
+        return (mType == 'pengering' || name.contains('kering') || name.contains('dry')) && mType != 'paket_cuci_kering';
       }).length;
 
   int get _gosokCount => _allItems.where((it) {
         final mType = (it.machineType ?? '').toLowerCase();
         final name = it.nama.toLowerCase();
-        return mType == 'gosok' || mType == 'iron' || name.contains('gosok') || name.contains('setrika');
+        return (mType == 'gosok' || mType == 'iron' || name.contains('gosok') || name.contains('setrika')) && mType != 'paket_cuci_kering';
       }).length;
 
   int get _tokoCount => _allItems.where((it) {
@@ -68,7 +80,8 @@ class _PesanPageState extends State<PesanPage> {
         final isCuci = mType == 'cuci' || name.contains('cuci') || name.contains('wash');
         final isKering = mType == 'pengering' || name.contains('kering') || name.contains('dry');
         final isGosok = mType == 'gosok' || mType == 'iron' || name.contains('gosok') || name.contains('setrika');
-        return !isCuci && !isKering && !isGosok;
+        final isPaket = mType == 'paket_cuci_kering';
+        return !isCuci && !isKering && !isGosok && !isPaket;
       }).length;
 
   // Customer Management
@@ -100,6 +113,10 @@ class _PesanPageState extends State<PesanPage> {
   Timer? _qrisTimer;
   String _midtransServerKey = '';
 
+  // Print & WhatsApp Receipt Preference Options
+  bool _shouldPrintReceipt = true;
+  bool _shouldSendWa = true;
+
   @override
   void initState() {
     super.initState();
@@ -108,6 +125,9 @@ class _PesanPageState extends State<PesanPage> {
     _loadCustomers();
     _loadPaymentCredentials();
     _loadLoyaltySettings();
+    _loadCurrentUser();
+    _loadDraftCount();
+    _loadDistributionPreferences();
 
     _searchProductController.addListener(_filterProducts);
 
@@ -122,6 +142,29 @@ class _PesanPageState extends State<PesanPage> {
       final parsed = int.tryParse(text) ?? 0;
       setState(() => _dpAmount = parsed);
     });
+  }
+
+  Future<void> _loadCurrentUser() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (mounted) {
+        setState(() {
+          _currentUserId = prefs.getInt('user_id') ?? 1;
+          _currentUserName = prefs.getString('user_name') ?? 'Kasir';
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _loadDraftCount() async {
+    try {
+      final drafts = await _databaseHelper.getAllOrderDrafts();
+      if (mounted) {
+        setState(() {
+          _draftCount = drafts.length;
+        });
+      }
+    } catch (_) {}
   }
 
   Future<void> _loadLoyaltySettings() async {
@@ -155,6 +198,32 @@ class _PesanPageState extends State<PesanPage> {
           _midtransServerKey = prefs.getString('midtrans_server_key') ?? '';
         });
       }
+    } catch (_) {}
+  }
+
+  Future<void> _loadDistributionPreferences() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (mounted) {
+        setState(() {
+          _shouldPrintReceipt = prefs.getBool('pos_auto_print_receipt') ?? true;
+          _shouldSendWa = prefs.getBool('pos_auto_send_wa') ?? true;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _savePrintPreference(bool value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pos_auto_print_receipt', value);
+    } catch (_) {}
+  }
+
+  Future<void> _saveWaPreference(bool value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pos_auto_send_wa', value);
     } catch (_) {}
   }
 
@@ -192,17 +261,20 @@ class _PesanPageState extends State<PesanPage> {
 
         // Category filter check
         bool matchesCategory = true;
-        if (_selectedCategory == 'cuci') {
-          matchesCategory = mType == 'cuci' || nameLower.contains('cuci') || nameLower.contains('wash');
+        if (_selectedCategory == 'paket') {
+          matchesCategory = mType == 'paket_cuci_kering';
+        } else if (_selectedCategory == 'cuci') {
+          matchesCategory = (mType == 'cuci' || nameLower.contains('cuci') || nameLower.contains('wash')) && mType != 'paket_cuci_kering';
         } else if (_selectedCategory == 'pengering') {
-          matchesCategory = mType == 'pengering' || nameLower.contains('kering') || nameLower.contains('dry');
+          matchesCategory = (mType == 'pengering' || nameLower.contains('kering') || nameLower.contains('dry')) && mType != 'paket_cuci_kering';
         } else if (_selectedCategory == 'gosok') {
-          matchesCategory = mType == 'gosok' || mType == 'iron' || nameLower.contains('gosok') || nameLower.contains('setrika');
+          matchesCategory = (mType == 'gosok' || mType == 'iron' || nameLower.contains('gosok') || nameLower.contains('setrika')) && mType != 'paket_cuci_kering';
         } else if (_selectedCategory == 'toko') {
           final isCuci = mType == 'cuci' || nameLower.contains('cuci') || nameLower.contains('wash');
           final isKering = mType == 'pengering' || nameLower.contains('kering') || nameLower.contains('dry');
           final isGosok = mType == 'gosok' || mType == 'iron' || nameLower.contains('gosok') || nameLower.contains('setrika');
-          matchesCategory = !isCuci && !isKering && !isGosok;
+          final isPaket = mType == 'paket_cuci_kering';
+          matchesCategory = !isCuci && !isKering && !isGosok && !isPaket;
         }
 
         if (!matchesCategory) return false;
@@ -218,7 +290,7 @@ class _PesanPageState extends State<PesanPage> {
       if ((_quantities[it.id ?? 0] ?? 0) > 0) {
         final m = (it.machineType ?? '').toLowerCase();
         final n = it.nama.toLowerCase();
-        if (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) {
+        if ((m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) && m != 'paket_cuci_kering') {
           return true;
         }
       }
@@ -231,7 +303,7 @@ class _PesanPageState extends State<PesanPage> {
       if ((_quantities[it.id ?? 0] ?? 0) > 0) {
         final m = (it.machineType ?? '').toLowerCase();
         final n = it.nama.toLowerCase();
-        if (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) {
+        if ((m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) && m != 'paket_cuci_kering') {
           return it;
         }
       }
@@ -322,6 +394,289 @@ class _PesanPageState extends State<PesanPage> {
     });
   }
 
+  Future<void> _saveCurrentCartAsDraft({bool silent = false}) async {
+    final totalItems = _calculateTotalItems();
+    if (totalItems <= 0) {
+      if (!silent && mounted) {
+        Globals.showWarningSnackBar('Keranjang nota masih kosong! Tambahkan item sebelum menyimpan draft.');
+      }
+      return;
+    }
+
+    final custName = _customerNameController.text.trim().isNotEmpty
+        ? _customerNameController.text.trim()
+        : 'Pelanggan Walk-In';
+    final custPhone = _customerPhoneController.text.trim();
+    final totalAmount = _calculateTotal();
+
+    final draftData = {
+      'customer_name': custName,
+      'customer_phone': custPhone,
+      'total_amount': totalAmount,
+      'items_count': totalItems,
+      'quantities_json': jsonEncode(_quantities.map((k, v) => MapEntry(k.toString(), v))),
+      'cart_order_json': jsonEncode(_cartItemOrder),
+      'notes_json': jsonEncode(_notes.map((k, v) => MapEntry(k.toString(), v))),
+      'tub_notes_json': jsonEncode(_tubNotes),
+      'user_id': _currentUserId,
+      'user_name': _currentUserName,
+      'created_at': DateTime.now().toIso8601String(),
+    };
+
+    try {
+      await _databaseHelper.insertOrderDraft(draftData);
+      await _loadDraftCount();
+
+      if (!silent) {
+        _clearCart();
+        _clearCustomer();
+        if (mounted) {
+          Globals.showSuccessSnackBar('Pesanan "$custName" berhasil disimpan ke Draft Pesanan!');
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        Globals.showWarningSnackBar('Gagal menyimpan draft: $e');
+      }
+    }
+  }
+
+  Future<void> _confirmResetCart() async {
+    final totalItems = _calculateTotalItems();
+    if (totalItems <= 0) {
+      _clearCart();
+      _clearCustomer();
+      return;
+    }
+
+    final custName = _customerNameController.text.trim().isNotEmpty
+        ? _customerNameController.text.trim()
+        : 'Pelanggan';
+
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(
+          children: [
+            Icon(Icons.warning_amber_rounded, color: StyleConstants.warningColor, size: 24),
+            SizedBox(width: 10),
+            Text('Reset Nota Kasir', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900)),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Nota kasir saat ini memiliki $totalItems item (${formatRp(_calculateTotal())}) untuk $custName.',
+              style: const TextStyle(fontSize: 13.5, color: StyleConstants.textBody),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFEFF6FF),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFBFDBFE)),
+              ),
+              child: const Row(
+                children: [
+                  Icon(Icons.info_outline_rounded, size: 20, color: Color(0xFF2563EB)),
+                  SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Anda dapat menyimpan pesanan ini sebagai Draft agar dapat dilanjutkan nanti, atau mengosongkan nota secara permanen.',
+                      style: TextStyle(fontSize: 12, color: Color(0xFF1E40AF)),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'cancel'),
+            child: const Text('Batal', style: TextStyle(fontWeight: FontWeight.bold, color: StyleConstants.textMuted)),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.pop(ctx, 'clear_permanent'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: StyleConstants.dangerColor,
+              side: const BorderSide(color: StyleConstants.dangerColor),
+            ),
+            child: const Text('Kosongkan Tanpa Simpan', style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+          ElevatedButton.icon(
+            onPressed: () => Navigator.pop(ctx, 'save_draft'),
+            icon: const Icon(Icons.bookmark_add_rounded, size: 16),
+            label: const Text('Simpan ke Draft & Reset', style: TextStyle(fontWeight: FontWeight.bold)),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: StyleConstants.primaryColor,
+              foregroundColor: Colors.white,
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (result == 'clear_permanent') {
+      _clearCart();
+      _clearCustomer();
+      if (mounted) {
+        Globals.showSuccessSnackBar('Nota kasir berhasil dikosongkan.');
+      }
+    } else if (result == 'save_draft') {
+      await _saveCurrentCartAsDraft();
+    }
+  }
+
+  Future<void> _resumeDraft(Map<String, dynamic> draft) async {
+    final currentItemsCount = _calculateTotalItems();
+    if (currentItemsCount > 0) {
+      final action = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Row(
+            children: [
+              Icon(Icons.help_outline_rounded, color: Color(0xFFF59E0B), size: 24),
+              SizedBox(width: 10),
+              Text('Keranjang Masih Berisi Item', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900)),
+            ],
+          ),
+          content: Text(
+            'Keranjang kasir saat ini memiliki $currentItemsCount item. Apakah ingin menyimpan pesanan saat ini ke Draft terlebih dahulu sebelum memuat draft "${draft['customer_name']}"?',
+            style: const TextStyle(fontSize: 13.5, color: StyleConstants.textBody, height: 1.4),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'cancel'),
+              child: const Text('Batal', style: TextStyle(fontWeight: FontWeight.bold, color: StyleConstants.textMuted)),
+            ),
+            OutlinedButton(
+              onPressed: () => Navigator.pop(ctx, 'overwrite'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: StyleConstants.dangerColor,
+                side: const BorderSide(color: StyleConstants.dangerColor),
+              ),
+              child: const Text('Timpa (Hapus)', style: TextStyle(fontWeight: FontWeight.bold)),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, 'save_and_resume'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: StyleConstants.primaryColor,
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('Simpan ke Draft & Muat', style: TextStyle(fontWeight: FontWeight.bold)),
+            ),
+          ],
+        ),
+      );
+
+      if (action == null || action == 'cancel') return;
+      if (action == 'save_and_resume') {
+        await _saveCurrentCartAsDraft(silent: true);
+      }
+    }
+
+    try {
+      final Map<String, dynamic> rawQuantities = jsonDecode(draft['quantities_json'] as String? ?? '{}');
+      final List<dynamic> rawCartOrder = jsonDecode(draft['cart_order_json'] as String? ?? '[]');
+      final Map<String, dynamic> rawNotes = jsonDecode(draft['notes_json'] as String? ?? '{}');
+      final Map<String, dynamic> rawTubNotes = jsonDecode(draft['tub_notes_json'] as String? ?? '{}');
+
+      final Map<int, int> restoredQuantities = {for (var item in _allItems) item.id ?? 0: 0};
+      rawQuantities.forEach((key, val) {
+        final intId = int.tryParse(key.toString());
+        if (intId != null) {
+          restoredQuantities[intId] = (val as num).toInt();
+        }
+      });
+
+      final List<int> restoredCartOrder = rawCartOrder
+          .map((e) => int.tryParse(e.toString()))
+          .where((e) => e != null)
+          .cast<int>()
+          .toList();
+
+      final Map<int, String> restoredNotes = {};
+      rawNotes.forEach((key, val) {
+        final intId = int.tryParse(key.toString());
+        if (intId != null && val != null && val.toString().isNotEmpty) {
+          restoredNotes[intId] = val.toString();
+        }
+      });
+
+      final Map<String, String> restoredTubNotes = {};
+      rawTubNotes.forEach((key, val) {
+        if (val != null && val.toString().isNotEmpty) {
+          restoredTubNotes[key.toString()] = val.toString();
+        }
+      });
+
+      setState(() {
+        _customerNameController.text = draft['customer_name'] == 'Pelanggan Walk-In' ? '' : (draft['customer_name'] ?? '');
+        _customerPhoneController.text = draft['customer_phone'] ?? '';
+        _quantities = restoredQuantities;
+        _cartItemOrder.clear();
+        _cartItemOrder.addAll(restoredCartOrder);
+        _notes.clear();
+        _notes.addAll(restoredNotes);
+        _tubNotes.clear();
+        _tubNotes.addAll(restoredTubNotes);
+        _cashController.clear();
+        _dpController.clear();
+        _qrisUrl = null;
+        _qrisId = null;
+        _claimFreeWash = false;
+      });
+
+      if (_customerPhoneController.text.trim().isNotEmpty) {
+        final matchedCust = _allCustomers.firstWhere(
+          (c) => c.phone == _customerPhoneController.text.trim(),
+          orElse: () => Customer(
+            name: _customerNameController.text,
+            phone: _customerPhoneController.text,
+            createdAt: DateTime.now(),
+          ),
+        );
+        _onCustomerSelected(matchedCust);
+      }
+
+      if (draft['id'] != null) {
+        await _databaseHelper.deleteOrderDraft(draft['id'] as int);
+      }
+      await _loadDraftCount();
+
+      if (mounted) {
+        Globals.showSuccessSnackBar('Draft pesanan "${draft['customer_name']}" berhasil dimuat ke kasir!');
+      }
+    } catch (e) {
+      if (mounted) {
+        Globals.showWarningSnackBar('Gagal memuat draft: $e');
+      }
+    }
+  }
+
+  Future<void> _showDraftsDialog() async {
+    await showDialog(
+      context: context,
+      barrierDismissible: true,
+      builder: (ctx) => _DraftsManagementDialog(
+        databaseHelper: _databaseHelper,
+        allItems: _allItems,
+        onResumeDraft: (draft) {
+          Navigator.pop(ctx);
+          _resumeDraft(draft);
+        },
+        onDraftsChanged: _loadDraftCount,
+      ),
+    );
+    _loadDraftCount();
+  }
+
   int _calculateTotal() {
     int total = 0;
     for (var item in _allItems) {
@@ -406,6 +761,7 @@ class _PesanPageState extends State<PesanPage> {
               children: [
                 TextField(
                   controller: searchController,
+                  autofocus: true,
                   decoration: StyleConstants.inputDecoration('Cari Nama Pelanggan atau No. WA...', Icons.search_rounded),
                   onChanged: (val) {
                     setModalState(() {
@@ -502,11 +858,31 @@ class _PesanPageState extends State<PesanPage> {
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
               elevation: 0,
             ),
-            onPressed: () {
-              if (nameCtrl.text.trim().isEmpty) {
-                ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Nama wajib diisi')));
+            onPressed: () async {
+              final trimmedName = nameCtrl.text.trim();
+              if (trimmedName.isEmpty) {
+                ScaffoldMessenger.of(ctx).showSnackBar(
+                  const SnackBar(content: Text('Nama pelanggan wajib diisi'), backgroundColor: Colors.red),
+                );
                 return;
               }
+
+              // Cek duplikasi nama pelanggan (case-insensitive)
+              final isDuplicate = await _databaseHelper.checkIfCustomerNameExists(trimmedName);
+              if (isDuplicate) {
+                if (ctx.mounted) {
+                  ScaffoldMessenger.of(ctx).showSnackBar(
+                    SnackBar(
+                      content: Text('Nama "$trimmedName" sudah terdaftar! Pilih dari daftar atau beri pembeda (misal: "$trimmedName 2").'),
+                      backgroundColor: Colors.red.shade700,
+                      behavior: SnackBarBehavior.floating,
+                      duration: const Duration(seconds: 4),
+                    ),
+                  );
+                }
+                return;
+              }
+
               Navigator.pop(ctx, true);
             },
             child: const Text('Simpan Data', style: TextStyle(fontWeight: FontWeight.bold)),
@@ -654,10 +1030,11 @@ class _PesanPageState extends State<PesanPage> {
 
         final m = (it.machineType ?? '').toLowerCase();
         final n = it.nama.toLowerCase();
+        final bool isPaket = m == 'paket_cuci_kering';
         final isIron = m == 'gosok' || m == 'iron' || n.contains('gosok') || n.contains('setrika') || n.contains('iron') || n.contains('lipat') || it.type == TransactionType.iron;
         final isDry = m == 'pengering' || n.contains('kering') || n.contains('dry') || n.contains('pengering');
-        final isWash = (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) && !n.contains('kering saja') && !isIron;
-        final isMachine = isWash || isDry;
+        final isWash = (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) && !n.contains('kering saja') && !isIron && !isPaket;
+        final isMachine = isWash || isDry || isPaket;
 
         // Collect per-tub notes for this item
         final List<String> itemTubNotes = [];
@@ -685,6 +1062,7 @@ class _PesanPageState extends State<PesanPage> {
             note: freeNote,
             machineType: 'cuci',
             itemId: it.id ?? 1,
+            earnLoyalty: false,
           ));
 
           if (qty > 1) {
@@ -703,10 +1081,11 @@ class _PesanPageState extends State<PesanPage> {
               note: remainingNote,
               machineType: it.machineType ?? (isWash ? 'cuci' : (isDry ? 'pengering' : (isIron ? 'gosok' : 'toko'))),
               itemId: it.id ?? 1,
+              earnLoyalty: it.earnLoyalty,
             ));
           }
         } else {
-          final String prefix = isWash ? 'Cuci' : (isDry ? 'Kering' : 'Item');
+          final String prefix = (isWash || isPaket) ? 'Cuci' : (isDry ? 'Kering' : 'Item');
           final itemNote = isMachine
               ? TubNoteHelper.formatTubNotes(
                   weights: itemTubNotes,
@@ -723,6 +1102,7 @@ class _PesanPageState extends State<PesanPage> {
             note: itemNote,
             machineType: it.machineType ?? (isWash ? 'cuci' : (isDry ? 'pengering' : (isIron ? 'gosok' : 'toko'))),
             itemId: it.id ?? 1,
+            earnLoyalty: it.earnLoyalty,
           ));
         }
       }
@@ -756,8 +1136,10 @@ class _PesanPageState extends State<PesanPage> {
         await _repository.decreaseStock(entry.key, entry.value);
       }
 
-      // Send WhatsApp Receipt
-      _sendWaReceipt(finalOrder, paymentMethodName, paidAmount);
+      // Send WhatsApp Receipt if option enabled
+      if (_shouldSendWa) {
+        _sendWaReceipt(finalOrder, paymentMethodName, paidAmount);
+      }
 
       if (mounted) {
         Navigator.of(context).pushReplacement(
@@ -767,6 +1149,7 @@ class _PesanPageState extends State<PesanPage> {
               isPaid: isPaidFlag,
               paymentMethod: paymentMethodName,
               paidAmount: paidAmount,
+              autoPrint: _shouldPrintReceipt,
             ),
           ),
         );
@@ -877,9 +1260,10 @@ class _PesanPageState extends State<PesanPage> {
 
         final m = (it.machineType ?? '').toLowerCase();
         final n = it.nama.toLowerCase();
-        final isWash = m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah');
+        final bool isPaket = m == 'paket_cuci_kering';
+        final isWash = (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) && m != 'paket_cuci_kering';
         final isDry = m == 'pengering' || n.contains('kering') || n.contains('dry');
-        final isMachine = isWash || isDry;
+        final isMachine = isWash || isDry || isPaket;
 
         // Collect per-tub notes for this item
         final List<String> itemTubNotes = [];
@@ -903,6 +1287,7 @@ class _PesanPageState extends State<PesanPage> {
             note: freeNote,
             machineType: 'cuci',
             itemId: it.id ?? 1,
+            earnLoyalty: false,
           ));
 
           final remainingQty = qty - 1;
@@ -921,10 +1306,11 @@ class _PesanPageState extends State<PesanPage> {
               note: normalNote,
               machineType: 'cuci',
               itemId: it.id ?? 1,
+              earnLoyalty: it.earnLoyalty,
             ));
           }
         } else {
-          final prefix = isWash ? 'Cuci' : (isDry ? 'Kering' : 'Item');
+          final prefix = (isWash || isPaket) ? 'Cuci' : (isDry ? 'Kering' : 'Item');
           final String itemNote = isMachine
               ? TubNoteHelper.formatTubNotes(
                   weights: itemTubNotes,
@@ -941,6 +1327,7 @@ class _PesanPageState extends State<PesanPage> {
             note: itemNote,
             machineType: it.machineType ?? (isWash ? 'cuci' : (isDry ? 'pengering' : 'toko')),
             itemId: it.id ?? 1,
+            earnLoyalty: it.earnLoyalty,
           ));
         }
       }
@@ -1331,10 +1718,17 @@ class _PesanPageState extends State<PesanPage> {
     for (var it in finalOrder.items) {
       final n = it.itemName.toLowerCase();
       final m = (it.machineType ?? '').toLowerCase();
+      final bool isPaket = m == 'paket_cuci_kering';
       final bool isIron = m == 'gosok' || m == 'iron' || n.contains('gosok') || n.contains('setrika') || n.contains('iron') || n.contains('lipat');
-      final bool isWash = (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) && !n.contains('kering saja') && !isIron;
-      if (isWash) {
-        activeKuponCalc += it.quantity;
+      final bool isWash = (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) && !n.contains('kering saja') && !isIron && !isPaket;
+      if (isPaket) {
+        if (it.earnLoyalty && it.price > 0) {
+          activeKuponCalc += it.quantity;
+        }
+      } else if (isWash) {
+        if (it.earnLoyalty && it.price > 0) {
+          activeKuponCalc += it.quantity;
+        }
       }
     }
 
@@ -1472,6 +1866,10 @@ class _PesanPageState extends State<PesanPage> {
                                             child: Row(
                                               children: [
                                                 _buildCategoryChip('semua', 'Semua (${_allItems.length})', Icons.dashboard_outlined),
+                                                if (_paketCount > 0) ...[
+                                                  const SizedBox(width: 8),
+                                                  _buildCategoryChip('paket', 'Paket ($_paketCount)', Icons.auto_awesome_outlined),
+                                                ],
                                                 const SizedBox(width: 8),
                                                 _buildCategoryChip('cuci', 'Cuci ($_cuciCount)', Icons.local_laundry_service_outlined),
                                                 const SizedBox(width: 8),
@@ -1652,6 +2050,77 @@ class _PesanPageState extends State<PesanPage> {
           ),
           const SizedBox(width: 16),
 
+          // Draft Pesanan Modal Trigger Button
+          OutlinedButton.icon(
+            onPressed: _showDraftsDialog,
+            icon: Icon(
+              Icons.inventory_2_rounded,
+              size: 16,
+              color: _draftCount > 0 ? const Color(0xFFD97706) : const Color(0xFF475569),
+            ),
+            label: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Draft Pesanan',
+                  style: TextStyle(
+                    color: _draftCount > 0 ? const Color(0xFFB45309) : const Color(0xFF334155),
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                if (_draftCount > 0) ...[
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF59E0B),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      '$_draftCount',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w900,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            style: OutlinedButton.styleFrom(
+              backgroundColor: _draftCount > 0 ? const Color(0xFFFFFBEB) : Colors.white,
+              side: BorderSide(
+                color: _draftCount > 0 ? const Color(0xFFF59E0B) : const Color(0xFFCBD5E1),
+                width: _draftCount > 0 ? 1.5 : 1.0,
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+          ),
+          const SizedBox(width: 8),
+
+          // Simpan Draft Button (Enabled when cart has items)
+          if (_calculateTotalItems() > 0) ...[
+            ElevatedButton.icon(
+              onPressed: () => _saveCurrentCartAsDraft(),
+              icon: const Icon(Icons.bookmark_add_rounded, size: 16, color: Colors.white),
+              label: const Text(
+                'Simpan Draft',
+                style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w800),
+              ),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF0D9488), // Teal 600
+                foregroundColor: Colors.white,
+                elevation: 0,
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
+
           // Restock Stok Button for Cashier/Staff
           OutlinedButton.icon(
             onPressed: () async {
@@ -1671,10 +2140,10 @@ class _PesanPageState extends State<PesanPage> {
           ),
           const SizedBox(width: 8),
 
-          // Clear cart button
+          // Clear cart button (Smart reset with draft option)
           if (_calculateTotalItems() > 0)
             OutlinedButton.icon(
-              onPressed: _clearCart,
+              onPressed: _confirmResetCart,
               icon: const Icon(Icons.delete_sweep_rounded, size: 18, color: StyleConstants.dangerColor),
               label: const Text('Reset Nota', style: TextStyle(color: StyleConstants.dangerColor, fontSize: 13, fontWeight: FontWeight.w800)),
               style: OutlinedButton.styleFrom(
@@ -1747,9 +2216,10 @@ class _PesanPageState extends State<PesanPage> {
     final nameLower = item.nama.toLowerCase();
     final mType = (item.machineType ?? '').toLowerCase();
 
-    final bool isCuci = mType == 'cuci' || nameLower.contains('cuci') || nameLower.contains('wash');
-    final bool isPengering = mType == 'pengering' || nameLower.contains('kering') || nameLower.contains('dry');
-    final bool isGosok = mType == 'gosok' || mType == 'iron' || nameLower.contains('gosok') || nameLower.contains('setrika');
+    final bool isPaket = mType == 'paket_cuci_kering';
+    final bool isCuci = !isPaket && (mType == 'cuci' || nameLower.contains('cuci') || nameLower.contains('wash'));
+    final bool isPengering = !isPaket && (mType == 'pengering' || nameLower.contains('kering') || nameLower.contains('dry'));
+    final bool isGosok = !isPaket && (mType == 'gosok' || mType == 'iron' || nameLower.contains('gosok') || nameLower.contains('setrika'));
     final bool isKiloan = nameLower.contains('kg') || nameLower.contains('kilo');
     final bool isExpress = nameLower.contains('exp') || nameLower.contains('kilat');
     final bool isBedcover = nameLower.contains('bed') || nameLower.contains('selimut') || nameLower.contains('sepatu');
@@ -1757,37 +2227,43 @@ class _PesanPageState extends State<PesanPage> {
     // Distinct Theme Accent Color
     final Color accentColor = isExpress
         ? StyleConstants.warningColor
-        : (isPengering
-            ? const Color(0xFFD97706) // Amber for Dryer
-            : (isCuci
-                ? StyleConstants.primaryColor // Blue for Washer
-                : (isGosok
-                    ? const Color(0xFF7C3AED) // Purple for Ironing
-                    : (isKiloan
-                        ? StyleConstants.successColor
-                        : (isBedcover ? StyleConstants.secondaryColor : const Color(0xFF059669)))))); // Emerald for Store Products/Sabun
+        : (isPaket
+            ? const Color(0xFF4F46E5) // Indigo for Paket Kombo
+            : (isPengering
+                ? const Color(0xFFD97706) // Amber for Dryer
+                : (isCuci
+                    ? StyleConstants.primaryColor // Blue for Washer
+                    : (isGosok
+                        ? const Color(0xFF7C3AED) // Purple for Ironing
+                        : (isKiloan
+                            ? StyleConstants.successColor
+                            : (isBedcover ? StyleConstants.secondaryColor : const Color(0xFF059669))))))); // Emerald for Store Products/Sabun
 
     final IconData categoryIcon = isExpress
         ? Icons.bolt_rounded
-        : (isPengering
-            ? Icons.wb_sunny_rounded
-            : (isCuci
-                ? Icons.local_laundry_service_rounded
-                : (isGosok
-                    ? Icons.iron_rounded
-                    : (isKiloan
-                        ? Icons.scale_rounded
-                        : (isBedcover ? Icons.inventory_2_rounded : Icons.shopping_bag_outlined)))));
+        : (isPaket
+            ? Icons.auto_awesome_rounded
+            : (isPengering
+                ? Icons.wb_sunny_rounded
+                : (isCuci
+                    ? Icons.local_laundry_service_rounded
+                    : (isGosok
+                        ? Icons.iron_rounded
+                        : (isKiloan
+                            ? Icons.scale_rounded
+                            : (isBedcover ? Icons.inventory_2_rounded : Icons.shopping_bag_outlined))))));
 
     final String categoryBadge = isExpress
         ? 'EXPRESS'
-        : (isPengering
-            ? 'PENGERING'
-            : (isCuci
-                ? 'CUCI'
-                : (isGosok
-                    ? 'GOSOK'
-                    : (isKiloan ? 'KILOAN' : (isBedcover ? 'SATUAN' : 'PRODUK')))));
+        : (isPaket
+            ? 'PAKET KOMBO'
+            : (isPengering
+                ? 'PENGERING'
+                : (isCuci
+                    ? 'CUCI'
+                    : (isGosok
+                        ? 'GOSOK'
+                        : (isKiloan ? 'KILOAN' : (isBedcover ? 'SATUAN' : 'PRODUK'))))));
 
     final bool hasStockLimit = !item.isUnlimitedStock && item.stock != null;
     final bool isOutOfStock = hasStockLimit && (item.stock ?? 0) <= 0;
@@ -2196,10 +2672,10 @@ class _PesanPageState extends State<PesanPage> {
 
         final m = (item.machineType ?? '').toLowerCase();
         final n = item.nama.toLowerCase();
-        final isWash = m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah');
-
-        final isDry = m == 'pengering' || n.contains('kering') || n.contains('dry');
-        final isMachine = isWash || isDry;
+        final bool isPaket = m == 'paket_cuci_kering';
+        final isWash = !isPaket && (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah'));
+        final isDry = !isPaket && (m == 'pengering' || n.contains('kering') || n.contains('dry'));
+        final isMachine = isPaket || isWash || isDry;
 
         if (_claimFreeWash && isWash && item.id == firstWash?.id && !freeRendered) {
           freeRendered = true;
@@ -2324,7 +2800,7 @@ class _PesanPageState extends State<PesanPage> {
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                   decoration: BoxDecoration(
-                    color: StyleConstants.primaryColor,
+                    color: isPaket ? const Color(0xFF4F46E5) : StyleConstants.primaryColor,
                     borderRadius: BorderRadius.circular(6),
                   ),
                   child: Text(
@@ -2347,6 +2823,20 @@ class _PesanPageState extends State<PesanPage> {
                         '@ ${formatRp(item.harga)}',
                         style: const TextStyle(fontSize: 11.5, color: StyleConstants.textMuted),
                       ),
+                      if (isPaket)
+                        Container(
+                          margin: const EdgeInsets.only(top: 2),
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFEEF2FF),
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(color: const Color(0xFFC7D2FE)),
+                          ),
+                          child: const Text(
+                            'Paket Kombo (Cuci + Kering)',
+                            style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFF4338CA)),
+                          ),
+                        ),
                       if (note != null && note.trim().isNotEmpty)
                         Text(
                           'Catatan: $note',
@@ -2374,7 +2864,7 @@ class _PesanPageState extends State<PesanPage> {
                 _buildTubWeightRow(
                   itemId: item.id ?? 0,
                   cycleIndex: i,
-                  cycleLabel: '${isWash ? "Cuci" : "Kering"} ${i + 1}',
+                  cycleLabel: '${isPaket ? "Tabung" : (isWash ? "Cuci" : "Kering")} ${i + 1}',
                 ),
           ],
         );
@@ -2514,7 +3004,11 @@ class _PesanPageState extends State<PesanPage> {
               ),
             ],
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 10),
+
+          // Checklist Opsi Cetak Struk
+          _buildPrintReceiptToggle(),
+          const SizedBox(height: 12),
 
           // --- CASH WORKBENCH ---
           if (_selectedPaymentTab == 'cash') ...[
@@ -2625,7 +3119,13 @@ class _PesanPageState extends State<PesanPage> {
                         const Icon(Icons.check_circle_rounded, size: 20),
                         const SizedBox(width: 8),
                         Text(
-                          total == 0 ? 'SELESAIKAN ORDER (RP 0)' : 'BAYAR LUNAS & CETAK STRUK (ENTER)',
+                          total == 0
+                              ? 'SELESAIKAN ORDER (RP 0)'
+                              : (_shouldPrintReceipt
+                                  ? 'BAYAR LUNAS & CETAK STRUK (ENTER)'
+                                  : (_shouldSendWa
+                                      ? 'BAYAR LUNAS & KIRIM WA (ENTER)'
+                                      : 'BAYAR LUNAS & SELESAIKAN (ENTER)')),
                           style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 14.5, letterSpacing: 0.3),
                         ),
                       ],
@@ -2755,7 +3255,12 @@ class _PesanPageState extends State<PesanPage> {
                   padding: const EdgeInsets.symmetric(vertical: 14),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                 ),
-                child: const Text('KONFIRMASI BAYAR DP', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13.5)),
+                child: Text(
+                  _shouldPrintReceipt
+                      ? 'KONFIRMASI BAYAR DP & CETAK'
+                      : (_shouldSendWa ? 'KONFIRMASI BAYAR DP & WA' : 'KONFIRMASI BAYAR DP'),
+                  style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 13.5),
+                ),
               ),
             ] else ...[
               ElevatedButton(
@@ -2766,12 +3271,209 @@ class _PesanPageState extends State<PesanPage> {
                   padding: const EdgeInsets.symmetric(vertical: 14),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                 ),
-                child: const Text('SIMPAN NOTA PIUTANG (TEMPO)', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13.5)),
+                child: Text(
+                  _shouldPrintReceipt
+                      ? 'SIMPAN NOTA PIUTANG & CETAK'
+                      : (_shouldSendWa ? 'SIMPAN NOTA PIUTANG & WA' : 'SIMPAN NOTA PIUTANG (TEMPO)'),
+                  style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 13.5),
+                ),
               ),
             ],
           ],
         ],
       ),
+    );
+  }
+
+  Widget _buildPrintReceiptToggle() {
+    return Row(
+      children: [
+        // Tile 1: Cetak Struk Fisik
+        Expanded(
+          child: Container(
+            decoration: BoxDecoration(
+              color: _shouldPrintReceipt ? const Color(0xFFF0FDF4) : Colors.white,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: _shouldPrintReceipt ? const Color(0xFF86EFAC) : StyleConstants.borderLight,
+                width: 1.2,
+              ),
+            ),
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: () {
+                  final newVal = !_shouldPrintReceipt;
+                  setState(() => _shouldPrintReceipt = newVal);
+                  _savePrintPreference(newVal);
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: Checkbox(
+                          value: _shouldPrintReceipt,
+                          activeColor: StyleConstants.successColor,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+                          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          visualDensity: VisualDensity.compact,
+                          onChanged: (val) {
+                            final newVal = val ?? true;
+                            setState(() => _shouldPrintReceipt = newVal);
+                            _savePrintPreference(newVal);
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Icon(
+                        _shouldPrintReceipt ? Icons.print_rounded : Icons.print_disabled_rounded,
+                        size: 18,
+                        color: _shouldPrintReceipt ? StyleConstants.successColor : StyleConstants.textMuted,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Row(
+                              children: [
+                                const Text(
+                                  'Cetak Struk',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w800,
+                                    color: StyleConstants.textHeading,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  _shouldPrintReceipt ? 'ON' : 'OFF',
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.w900,
+                                    color: _shouldPrintReceipt ? const Color(0xFF15803D) : StyleConstants.textMuted,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            Text(
+                              _shouldPrintReceipt ? 'Printer Thermal' : 'Lewati cetak',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: _shouldPrintReceipt ? const Color(0xFF166534) : StyleConstants.textMuted,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+
+        const SizedBox(width: 8),
+
+        // Tile 2: Kirim WhatsApp Nota
+        Expanded(
+          child: Container(
+            decoration: BoxDecoration(
+              color: _shouldSendWa ? const Color(0xFFF0FDF4) : Colors.white,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: _shouldSendWa ? const Color(0xFF86EFAC) : StyleConstants.borderLight,
+                width: 1.2,
+              ),
+            ),
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: () {
+                  final newVal = !_shouldSendWa;
+                  setState(() => _shouldSendWa = newVal);
+                  _saveWaPreference(newVal);
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: Checkbox(
+                          value: _shouldSendWa,
+                          activeColor: const Color(0xFF25D366),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+                          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          visualDensity: VisualDensity.compact,
+                          onChanged: (val) {
+                            final newVal = val ?? true;
+                            setState(() => _shouldSendWa = newVal);
+                            _saveWaPreference(newVal);
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Icon(
+                        _shouldSendWa ? Icons.phone_android_rounded : Icons.phonelink_erase_rounded,
+                        size: 18,
+                        color: _shouldSendWa ? const Color(0xFF16A34A) : StyleConstants.textMuted,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Row(
+                              children: [
+                                const Text(
+                                  'Kirim WA',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w800,
+                                    color: StyleConstants.textHeading,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  _shouldSendWa ? 'ON' : 'OFF',
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.w900,
+                                    color: _shouldSendWa ? const Color(0xFF15803D) : StyleConstants.textMuted,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            Text(
+                              _shouldSendWa ? 'Kirim ke HP' : 'Lewati kirim WA',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: _shouldSendWa ? const Color(0xFF166534) : StyleConstants.textMuted,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -2832,6 +3534,858 @@ class _PesanPageState extends State<PesanPage> {
             color: isExact
                 ? (isSelected ? Colors.white : StyleConstants.primaryColor)
                 : (isSelected ? Colors.white : StyleConstants.textHeading),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// DRAFTS MANAGEMENT DIALOG (HOLD & DRAFT SYSTEM WITH MULTI-SELECT DELETION)
+// ============================================================================
+class _DraftsManagementDialog extends StatefulWidget {
+  final DatabaseHelper databaseHelper;
+  final List<TransactionModel> allItems;
+  final Function(Map<String, dynamic> draft) onResumeDraft;
+  final VoidCallback onDraftsChanged;
+
+  const _DraftsManagementDialog({
+    required this.databaseHelper,
+    required this.allItems,
+    required this.onResumeDraft,
+    required this.onDraftsChanged,
+  });
+
+  @override
+  State<_DraftsManagementDialog> createState() => _DraftsManagementDialogState();
+}
+
+class _DraftsManagementDialogState extends State<_DraftsManagementDialog> {
+  List<Map<String, dynamic>> _drafts = [];
+  final Set<int> _selectedIds = {};
+  bool _isLoading = true;
+  final TextEditingController _searchController = TextEditingController();
+  String _searchQuery = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadDrafts();
+    _searchController.addListener(() {
+      setState(() {
+        _searchQuery = _searchController.text.trim().toLowerCase();
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadDrafts() async {
+    setState(() => _isLoading = true);
+    try {
+      final data = await widget.databaseHelper.getAllOrderDrafts();
+      if (mounted) {
+        setState(() {
+          _drafts = data;
+          _selectedIds.removeWhere((id) => !_drafts.any((d) => (d['id'] as int?) == id));
+          _isLoading = false;
+        });
+        widget.onDraftsChanged();
+      }
+    } catch (_) {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  List<Map<String, dynamic>> _getFilteredDrafts() {
+    if (_searchQuery.isEmpty) return _drafts;
+    return _drafts.where((draft) {
+      final name = (draft['customer_name'] ?? '').toString().toLowerCase();
+      final phone = (draft['customer_phone'] ?? '').toString().toLowerCase();
+      final cashier = (draft['user_name'] ?? '').toString().toLowerCase();
+      return name.contains(_searchQuery) || phone.contains(_searchQuery) || cashier.contains(_searchQuery);
+    }).toList();
+  }
+
+  void _toggleSelectAll() {
+    final filtered = _getFilteredDrafts();
+    final filteredIds = filtered.map((d) => d['id'] as int).toSet();
+    final isAllSelected = filteredIds.isNotEmpty && _selectedIds.containsAll(filteredIds);
+
+    setState(() {
+      if (isAllSelected) {
+        _selectedIds.removeAll(filteredIds);
+      } else {
+        _selectedIds.addAll(filteredIds);
+      }
+    });
+  }
+
+  Future<void> _deleteSingleDraft(Map<String, dynamic> draft) async {
+    final id = draft['id'] as int;
+    final custName = draft['customer_name'] ?? 'Pelanggan';
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(
+          children: [
+            Icon(Icons.delete_outline_rounded, color: StyleConstants.dangerColor, size: 24),
+            SizedBox(width: 10),
+            Text('Hapus Draft Pesanan', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900)),
+          ],
+        ),
+        content: Text(
+          'Apakah Anda yakin ingin menghapus draft pesanan "$custName" (${formatRp(draft['total_amount'] ?? 0)}) secara permanen?',
+          style: const TextStyle(fontSize: 13.5, color: StyleConstants.textBody),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Batal', style: TextStyle(fontWeight: FontWeight.bold, color: StyleConstants.textMuted)),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: StyleConstants.dangerColor,
+              foregroundColor: Colors.white,
+            ),
+            child: const Text('Hapus Draft', style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+
+    if (confirm == true) {
+      await widget.databaseHelper.deleteOrderDraft(id);
+      _selectedIds.remove(id);
+      await _loadDrafts();
+      Globals.showSuccessSnackBar('Draft pesanan "$custName" berhasil dihapus.');
+    }
+  }
+
+  Future<void> _deleteSelectedDrafts() async {
+    if (_selectedIds.isEmpty) return;
+
+    final count = _selectedIds.length;
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(
+          children: [
+            Icon(Icons.delete_sweep_rounded, color: StyleConstants.dangerColor, size: 24),
+            SizedBox(width: 10),
+            Text('Hapus Masal Draft', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900)),
+          ],
+        ),
+        content: Text(
+          'Apakah Anda yakin ingin menghapus $count draft pesanan yang dipilih secara permanen?',
+          style: const TextStyle(fontSize: 13.5, color: StyleConstants.textBody),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Batal', style: TextStyle(fontWeight: FontWeight.bold, color: StyleConstants.textMuted)),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: StyleConstants.dangerColor,
+              foregroundColor: Colors.white,
+            ),
+            child: Text('Hapus $count Draft', style: const TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+
+    if (confirm == true) {
+      await widget.databaseHelper.deleteMultipleOrderDrafts(_selectedIds.toList());
+      _selectedIds.clear();
+      await _loadDrafts();
+      Globals.showSuccessSnackBar('$count draft pesanan berhasil dihapus.');
+    }
+  }
+
+  Future<void> _deleteAllDrafts() async {
+    if (_drafts.isEmpty) return;
+
+    final count = _drafts.length;
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(
+          children: [
+            Icon(Icons.warning_rounded, color: StyleConstants.dangerColor, size: 24),
+            SizedBox(width: 10),
+            Text('Hapus SEMUA Draft', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900)),
+          ],
+        ),
+        content: Text(
+          'PERINGATAN: Semua ($count) draft pesanan pelanggan akan dihapus secara permanen dari sistem. Tindakan ini tidak dapat dibatalkan.',
+          style: const TextStyle(fontSize: 13.5, color: StyleConstants.textBody),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Batal', style: TextStyle(fontWeight: FontWeight.bold, color: StyleConstants.textMuted)),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: StyleConstants.dangerColor,
+              foregroundColor: Colors.white,
+            ),
+            child: const Text('Ya, Hapus Semua', style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+
+    if (confirm == true) {
+      await widget.databaseHelper.deleteAllOrderDrafts();
+      _selectedIds.clear();
+      await _loadDrafts();
+      Globals.showSuccessSnackBar('Semua draft pesanan berhasil dibersihkan.');
+    }
+  }
+
+  List<Widget> _buildDraftItemsPreview(Map<String, dynamic> draft) {
+    try {
+      final Map<String, dynamic> quantities = jsonDecode(draft['quantities_json'] as String? ?? '{}');
+      final Map<String, dynamic> tubNotes = jsonDecode(draft['tub_notes_json'] as String? ?? '{}');
+      final List<Widget> chips = [];
+
+      quantities.forEach((key, val) {
+        final itemId = int.tryParse(key.toString());
+        final qty = (val as num?)?.toInt() ?? 0;
+        if (itemId != null && qty > 0) {
+          final item = widget.allItems.firstWhere(
+            (it) => it.id == itemId,
+            orElse: () => TransactionModel(
+              id: itemId,
+              nama: 'Paket #$itemId',
+              harga: 0,
+              createdAt: DateTime.now(),
+            ),
+          );
+
+          final List<String> tubWeights = [];
+          for (int i = 0; i < qty; i++) {
+            final tw = tubNotes['${itemId}_$i']?.toString().trim();
+            if (tw != null && tw.isNotEmpty) {
+              tubWeights.add(tw);
+            }
+          }
+
+          final String tubSummary = tubWeights.isNotEmpty ? ' (${tubWeights.join(', ')})' : '';
+
+          chips.add(
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF1F5F9),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: const Color(0xFFCBD5E1)),
+              ),
+              child: Text(
+                '${item.nama} ×$qty$tubSummary',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF334155),
+                ),
+              ),
+            ),
+          );
+        }
+      });
+
+      if (chips.isEmpty) {
+        return [
+          const Text('Tidak ada rincian item', style: TextStyle(fontSize: 11.5, color: StyleConstants.textMuted)),
+        ];
+      }
+
+      return chips;
+    } catch (_) {
+      return [
+        Text('${draft['items_count'] ?? 0} item tersimpan', style: const TextStyle(fontSize: 11.5, color: StyleConstants.textMuted)),
+      ];
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final filteredDrafts = _getFilteredDrafts();
+    final filteredIds = filteredDrafts.map((d) => d['id'] as int).toSet();
+    final isAllSelected = filteredIds.isNotEmpty && _selectedIds.containsAll(filteredIds);
+
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
+      child: Container(
+        width: 960,
+        height: 680,
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(20),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.15),
+              blurRadius: 24,
+              offset: const Offset(0, 8),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(20),
+          child: Scaffold(
+            backgroundColor: const Color(0xFFF8FAFC),
+            body: Column(
+              children: [
+                // 1. DIALOG TOP HEADER BAR
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+                  decoration: const BoxDecoration(
+                    color: Colors.white,
+                    border: Border(bottom: BorderSide(color: StyleConstants.borderLight)),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: StyleConstants.primaryColor,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(Icons.inventory_2_rounded, color: Colors.white, size: 22),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                const Text(
+                                  'DRAFT PESANAN PELANGGAN',
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w900,
+                                    color: StyleConstants.textHeading,
+                                    letterSpacing: -0.3,
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFEFF6FF),
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(color: const Color(0xFFBFDBFE)),
+                                  ),
+                                  child: Text(
+                                    '${_drafts.length} Tersimpan',
+                                    style: const TextStyle(
+                                      color: Color(0xFF1D4ED8),
+                                      fontWeight: FontWeight.w800,
+                                      fontSize: 11.5,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 2),
+                            const Text(
+                              'Kelola antrean transaksi yang ditunda, lanjutkan pesanan ke kasir, atau hapus draft yang dibatalkan.',
+                              style: TextStyle(fontSize: 12, color: StyleConstants.textMuted),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close_rounded, color: StyleConstants.textMuted, size: 22),
+                        tooltip: 'Tutup Dialog (Esc)',
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                    ],
+                  ),
+                ),
+
+                // 2. ACTION & FILTER TOOLBAR
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                  decoration: const BoxDecoration(
+                    color: Colors.white,
+                    border: Border(bottom: BorderSide(color: StyleConstants.borderLight)),
+                  ),
+                  child: Row(
+                    children: [
+                      // Select All Checkbox
+                      InkWell(
+                        onTap: filteredDrafts.isNotEmpty ? _toggleSelectAll : null,
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: isAllSelected ? const Color(0xFFEFF6FF) : Colors.transparent,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: isAllSelected ? StyleConstants.primaryColor : StyleConstants.borderLight,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: Checkbox(
+                                  value: isAllSelected,
+                                  tristate: _selectedIds.isNotEmpty && !isAllSelected,
+                                  onChanged: filteredDrafts.isNotEmpty ? (_) => _toggleSelectAll() : null,
+                                  activeColor: StyleConstants.primaryColor,
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                isAllSelected ? 'Batalkan Semua' : 'Pilih Semua',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: isAllSelected ? StyleConstants.primaryColor : StyleConstants.textBody,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+
+                      // Selected Counter Badge
+                      if (_selectedIds.isNotEmpty) ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFEF2F2),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: const Color(0xFFFECACA)),
+                          ),
+                          child: Text(
+                            '${_selectedIds.length} Terpilih',
+                            style: const TextStyle(
+                              color: Color(0xFFB91C1C),
+                              fontWeight: FontWeight.w900,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+
+                        // Delete Selected Button
+                        ElevatedButton.icon(
+                          onPressed: _deleteSelectedDrafts,
+                          icon: const Icon(Icons.delete_sweep_rounded, size: 16, color: Colors.white),
+                          label: Text(
+                            'Hapus Terpilih (${_selectedIds.length})',
+                            style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+                          ),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: StyleConstants.dangerColor,
+                            foregroundColor: Colors.white,
+                            elevation: 0,
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                      ],
+
+                      const Spacer(),
+
+                      // Search Input
+                      SizedBox(
+                        width: 260,
+                        height: 38,
+                        child: TextField(
+                          controller: _searchController,
+                          style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: StyleConstants.textHeading),
+                          decoration: InputDecoration(
+                            hintText: 'Cari nama / no. HP...',
+                            hintStyle: const TextStyle(fontSize: 12, color: StyleConstants.textMuted),
+                            prefixIcon: const Icon(Icons.search_rounded, size: 18, color: StyleConstants.textMuted),
+                            suffixIcon: _searchController.text.isNotEmpty
+                                ? IconButton(
+                                    icon: const Icon(Icons.clear_rounded, size: 16),
+                                    onPressed: () => _searchController.clear(),
+                                  )
+                                : null,
+                            filled: true,
+                            fillColor: const Color(0xFFF1F5F9),
+                            contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              borderSide: const BorderSide(color: StyleConstants.borderLight),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              borderSide: const BorderSide(color: StyleConstants.borderLight),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              borderSide: const BorderSide(color: StyleConstants.primaryColor),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+
+                      // Purge All Drafts (Danger Outlined)
+                      if (_drafts.isNotEmpty)
+                        OutlinedButton.icon(
+                          onPressed: _deleteAllDrafts,
+                          icon: const Icon(Icons.delete_forever_rounded, size: 16, color: StyleConstants.dangerColor),
+                          label: const Text('Hapus Semua', style: TextStyle(color: StyleConstants.dangerColor, fontSize: 12, fontWeight: FontWeight.w800)),
+                          style: OutlinedButton.styleFrom(
+                            side: BorderSide(color: StyleConstants.dangerColor.withValues(alpha: 0.4)),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+
+                // 3. DRAFTS LIST OR EMPTY STATE
+                Expanded(
+                  child: _isLoading
+                      ? const Center(
+                          child: CircularProgressIndicator(color: StyleConstants.primaryColor),
+                        )
+                      : filteredDrafts.isEmpty
+                          ? Center(
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.all(24),
+                                    decoration: const BoxDecoration(
+                                      color: Colors.white,
+                                      shape: BoxShape.circle,
+                                    ),
+                                    child: Icon(
+                                      _searchQuery.isNotEmpty ? Icons.search_off_rounded : Icons.inventory_2_outlined,
+                                      size: 56,
+                                      color: const Color(0xFF94A3B8),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 16),
+                                  Text(
+                                    _searchQuery.isNotEmpty
+                                        ? 'Tidak Ditemukan Draft yang Cocok'
+                                        : 'Belum Ada Draft Pesanan Tersimpan',
+                                    style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w900,
+                                      color: StyleConstants.textHeading,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    _searchQuery.isNotEmpty
+                                        ? 'Coba kata kunci pencarian nama atau nomor HP lainnya.'
+                                        : 'Saat kasir ingin menunda transaksi pelanggan, klik "Simpan Draft" di bilah atas.',
+                                    style: const TextStyle(fontSize: 13, color: StyleConstants.textMuted),
+                                  ),
+                                ],
+                              ),
+                            )
+                          : ListView.separated(
+                              padding: const EdgeInsets.all(20),
+                              itemCount: filteredDrafts.length,
+                              separatorBuilder: (_, __) => const SizedBox(height: 12),
+                              itemBuilder: (context, index) {
+                                final draft = filteredDrafts[index];
+                                final id = draft['id'] as int;
+                                final isSelected = _selectedIds.contains(id);
+                                final custName = draft['customer_name'] ?? 'Pelanggan Walk-In';
+                                final custPhone = draft['customer_phone'] ?? '';
+                                final totalAmount = draft['total_amount'] ?? 0;
+                                final itemsCount = draft['items_count'] ?? 0;
+                                final cashier = draft['user_name'] ?? 'Kasir';
+                                final createdAtStr = draft['created_at'] ?? '';
+                                final dt = DateTime.tryParse(createdAtStr) ?? DateTime.now();
+                                final formattedDate = DateFormat('dd MMM yyyy, HH:mm').format(dt);
+
+                                return AnimatedContainer(
+                                  duration: const Duration(milliseconds: 150),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white,
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                      color: isSelected ? StyleConstants.primaryColor : StyleConstants.borderLight,
+                                      width: isSelected ? 1.8 : 1.0,
+                                    ),
+                                    boxShadow: isSelected
+                                        ? [
+                                            BoxShadow(
+                                              color: StyleConstants.primaryColor.withValues(alpha: 0.12),
+                                              blurRadius: 8,
+                                              offset: const Offset(0, 3),
+                                            ),
+                                          ]
+                                        : [
+                                            BoxShadow(
+                                              color: Colors.black.withValues(alpha: 0.02),
+                                              blurRadius: 4,
+                                              offset: const Offset(0, 2),
+                                            ),
+                                          ],
+                                  ),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                                    child: Row(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        // Checkbox for selection
+                                        Padding(
+                                          padding: const EdgeInsets.only(top: 2),
+                                          child: SizedBox(
+                                            width: 22,
+                                            height: 22,
+                                            child: Checkbox(
+                                              value: isSelected,
+                                              onChanged: (val) {
+                                                setState(() {
+                                                  if (val == true) {
+                                                    _selectedIds.add(id);
+                                                  } else {
+                                                    _selectedIds.remove(id);
+                                                  }
+                                                });
+                                              },
+                                              activeColor: StyleConstants.primaryColor,
+                                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 14),
+
+                                        // Customer Avatar
+                                        Container(
+                                          width: 44,
+                                          height: 44,
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFFEFF6FF),
+                                            borderRadius: BorderRadius.circular(12),
+                                            border: Border.all(color: const Color(0xFFBFDBFE)),
+                                          ),
+                                          child: Center(
+                                            child: Text(
+                                              custName.isNotEmpty ? custName[0].toUpperCase() : 'P',
+                                              style: const TextStyle(
+                                                fontSize: 18,
+                                                fontWeight: FontWeight.w900,
+                                                color: StyleConstants.primaryColor,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 14),
+
+                                        // Main Information Column
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              // Customer Name + Badges Row
+                                              Row(
+                                                children: [
+                                                  Text(
+                                                    custName,
+                                                    style: const TextStyle(
+                                                      fontSize: 15,
+                                                      fontWeight: FontWeight.w900,
+                                                      color: StyleConstants.textHeading,
+                                                    ),
+                                                  ),
+                                                  if (custPhone.isNotEmpty) ...[
+                                                    const SizedBox(width: 8),
+                                                    Container(
+                                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                                      decoration: BoxDecoration(
+                                                        color: const Color(0xFFF0FDF4),
+                                                        borderRadius: BorderRadius.circular(6),
+                                                        border: Border.all(color: const Color(0xFFBBF7D0)),
+                                                      ),
+                                                      child: Row(
+                                                        mainAxisSize: MainAxisSize.min,
+                                                        children: [
+                                                          const Icon(Icons.phone_rounded, size: 11, color: Color(0xFF15803D)),
+                                                          const SizedBox(width: 4),
+                                                          Text(
+                                                            custPhone,
+                                                            style: const TextStyle(
+                                                              fontSize: 11,
+                                                              fontWeight: FontWeight.w800,
+                                                              color: Color(0xFF15803D),
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ),
+                                                    ),
+                                                  ],
+                                                  const SizedBox(width: 8),
+                                                  Container(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                                    decoration: BoxDecoration(
+                                                      color: const Color(0xFFF1F5F9),
+                                                      borderRadius: BorderRadius.circular(6),
+                                                    ),
+                                                    child: Row(
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      children: [
+                                                        const Icon(Icons.schedule_rounded, size: 11, color: StyleConstants.textMuted),
+                                                        const SizedBox(width: 4),
+                                                        Text(
+                                                          formattedDate,
+                                                          style: const TextStyle(
+                                                            fontSize: 11,
+                                                            fontWeight: FontWeight.w700,
+                                                            color: StyleConstants.textMuted,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  Container(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                                    decoration: BoxDecoration(
+                                                      color: const Color(0xFFF1F5F9),
+                                                      borderRadius: BorderRadius.circular(6),
+                                                    ),
+                                                    child: Row(
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      children: [
+                                                        const Icon(Icons.badge_rounded, size: 11, color: StyleConstants.textMuted),
+                                                        const SizedBox(width: 4),
+                                                        Text(
+                                                          cashier,
+                                                          style: const TextStyle(
+                                                            fontSize: 11,
+                                                            fontWeight: FontWeight.w700,
+                                                            color: StyleConstants.textMuted,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                              const SizedBox(height: 8),
+
+                                              // Summary Pricing & Items Count
+                                              Row(
+                                                children: [
+                                                  Text(
+                                                    formatRp(totalAmount),
+                                                    style: StyleConstants.tabularNumbers(
+                                                      fontSize: 16.5,
+                                                      fontWeight: FontWeight.w900,
+                                                      color: const Color(0xFF059669), // Emerald 600
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 10),
+                                                  Container(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                                    decoration: BoxDecoration(
+                                                      color: const Color(0xFFF8FAFC),
+                                                      borderRadius: BorderRadius.circular(6),
+                                                      border: Border.all(color: StyleConstants.borderLight),
+                                                    ),
+                                                    child: Text(
+                                                      '$itemsCount Item Cucian',
+                                                      style: const TextStyle(
+                                                        fontSize: 11.5,
+                                                        fontWeight: FontWeight.w800,
+                                                        color: Color(0xFF475569),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                              const SizedBox(height: 8),
+
+                                              // Breakdown Chips of Items
+                                              Wrap(
+                                                spacing: 6,
+                                                runSpacing: 6,
+                                                children: _buildDraftItemsPreview(draft),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        const SizedBox(width: 16),
+
+                                        // Right Actions: Resume Order & Delete Button
+                                        Column(
+                                          crossAxisAlignment: CrossAxisAlignment.end,
+                                          children: [
+                                            ElevatedButton.icon(
+                                              onPressed: () => widget.onResumeDraft(draft),
+                                              icon: const Icon(Icons.shopping_cart_checkout_rounded, size: 16, color: Colors.white),
+                                              label: const Text(
+                                                'Muat ke Kasir',
+                                                style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13),
+                                              ),
+                                              style: ElevatedButton.styleFrom(
+                                                backgroundColor: StyleConstants.primaryColor,
+                                                foregroundColor: Colors.white,
+                                                elevation: 0,
+                                                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                              ),
+                                            ),
+                                            const SizedBox(height: 8),
+                                            OutlinedButton.icon(
+                                              onPressed: () => _deleteSingleDraft(draft),
+                                              icon: const Icon(Icons.delete_outline_rounded, size: 15, color: StyleConstants.dangerColor),
+                                              label: const Text(
+                                                'Hapus Draft',
+                                                style: TextStyle(
+                                                  color: StyleConstants.dangerColor,
+                                                  fontWeight: FontWeight.w800,
+                                                  fontSize: 12,
+                                                ),
+                                              ),
+                                              style: OutlinedButton.styleFrom(
+                                                side: BorderSide(color: StyleConstants.dangerColor.withValues(alpha: 0.35)),
+                                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

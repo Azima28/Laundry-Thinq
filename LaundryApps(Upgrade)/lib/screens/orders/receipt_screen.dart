@@ -17,6 +17,7 @@ class ReceiptScreen extends StatefulWidget {
   final bool isPaid;
   final String paymentMethod;
   final int paidAmount;
+  final bool autoPrint;
 
   const ReceiptScreen({
     super.key,
@@ -24,6 +25,7 @@ class ReceiptScreen extends StatefulWidget {
     this.isPaid = false,
     this.paymentMethod = 'cash',
     this.paidAmount = 0,
+    this.autoPrint = true,
   });
 
   @override
@@ -53,10 +55,12 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
     _calculateDuration();
     _loadOrderUsages();
 
-    // Auto-print receipt directly upon opening screen
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _printReceipt();
-    });
+    // Auto-print receipt directly upon opening screen if autoPrint is enabled
+    if (widget.autoPrint) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _printReceipt();
+      });
+    }
   }
 
   Future<void> _loadOrderUsages() async {
@@ -932,6 +936,29 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
             ],
           ),
           const SizedBox(height: 16),
+          if (!widget.autoPrint) ...[
+            Container(
+              margin: const EdgeInsets.only(bottom: 14),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF8FAFC),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: StyleConstants.borderLight),
+              ),
+              child: const Row(
+                children: [
+                  Icon(Icons.info_outline_rounded, size: 16, color: StyleConstants.textMuted),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Pencetakan otomatis dilewati (opsi cetak dinonaktifkan di kasir). Tekan Enter atau klik tombol di bawah jika pelanggan meminta struk fisik.',
+                      style: TextStyle(fontSize: 11.5, color: StyleConstants.textMuted, fontWeight: FontWeight.w500),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           ElevatedButton.icon(
             onPressed: _isPrinting ? null : _printReceipt,
             icon: _isPrinting

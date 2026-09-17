@@ -46,3 +46,10 @@ LaundryApps(Upgrade)/*.log
 # OS files
 .DS_Store
 Thumbs.db
+
+# Installer output & temporary prototyping binaries
+installer_output/*.exe
+smartlife/
+prototype_*.py
+snapshot.json
+

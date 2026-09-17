@@ -13,6 +13,8 @@ import '../../services/machine_status_service.dart';
 import '../../utils/style_constants.dart';
 import '../../utils/currency_format.dart';
 import '../../utils/contact_import_export_helper.dart';
+import '../orders/receipt_screen.dart';
+import '../../utils/tub_note_helper.dart';
 
 class CustomerScreen extends StatefulWidget {
   const CustomerScreen({super.key});
@@ -25,6 +27,7 @@ class _CustomerScreenState extends State<CustomerScreen> {
   final DatabaseHelper _db = DatabaseHelper.instance;
   List<Customer> _customers = [];
   List<Customer> _filteredCustomers = [];
+  Set<String> _duplicateCustomerNames = {};
   bool _isLoading = true;
   final TextEditingController _searchController = TextEditingController();
 
@@ -68,10 +71,12 @@ class _CustomerScreenState extends State<CustomerScreen> {
     if (!mounted) return;
     setState(() => _isLoading = true);
     final data = await _db.getAllCustomers();
+    final dupes = await _db.getDuplicateCustomerNames();
     if (mounted) {
       setState(() {
         _customers = data.map((e) => Customer.fromMap(e)).toList();
         _filteredCustomers = _customers;
+        _duplicateCustomerNames = dupes;
         _isLoading = false;
 
         // Refresh detail info of selected customer if modified
@@ -94,6 +99,7 @@ class _CustomerScreenState extends State<CustomerScreen> {
         o.customerName.trim().toLowerCase() == customer.name.trim().toLowerCase() ||
         (customer.phone.isNotEmpty && o.customerPhone == customer.phone)
       ).toList();
+      filtered.sort((a, b) => b.orderDate.compareTo(a.orderDate));
       if (mounted) {
         setState(() {
           _selectedCustomerOrders = filtered;
@@ -197,11 +203,57 @@ class _CustomerScreenState extends State<CustomerScreen> {
               child: const Text('Batal', style: TextStyle(color: Color(0xFF64748B))),
             ),
             ElevatedButton(
-              onPressed: () {
-                if (nameController.text.trim().isEmpty) {
-                  ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Nama pelanggan wajib diisi')));
+              onPressed: () async {
+                final trimmedName = nameController.text.trim();
+                if (trimmedName.isEmpty) {
+                  ScaffoldMessenger.of(ctx).showSnackBar(
+                    const SnackBar(content: Text('Nama pelanggan wajib diisi'), backgroundColor: Colors.red),
+                  );
                   return;
                 }
+
+                // Cek apakah nama sudah digunakan (case-insensitive)
+                final isDuplicate = await _db.checkIfCustomerNameExists(
+                  trimmedName,
+                  excludeId: customer?.id,
+                );
+
+                if (isDuplicate) {
+                  if (ctx.mounted) {
+                    showDialog(
+                      context: ctx,
+                      builder: (errCtx) => AlertDialog(
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                        title: const Row(
+                          children: [
+                            Icon(Icons.error_outline_rounded, color: Colors.red, size: 24),
+                            SizedBox(width: 8),
+                            Text('Nama Sudah Digunakan', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                          ],
+                        ),
+                        content: Text(
+                          customer == null
+                              ? 'Nama pelanggan "$trimmedName" sudah terdaftar di sistem (tidak membedakan huruf besar/kecil).\n\nSilakan gunakan nama lain atau beri nama pembeda (contoh: "$trimmedName 2" atau "$trimmedName (Jl. Mawar)").'
+                              : 'Nama pelanggan "$trimmedName" sudah digunakan oleh data pelanggan lain di sistem.\n\nSilakan ubah nama atau tambahkan pembeda (contoh: "$trimmedName 2" atau lokasi) agar riwayat cucian dan loyalti tidak tertukar.',
+                          style: const TextStyle(fontSize: 14, height: 1.4),
+                        ),
+                        actions: [
+                          ElevatedButton(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: StyleConstants.primaryColor,
+                              foregroundColor: Colors.white,
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                            ),
+                            onPressed: () => Navigator.pop(errCtx),
+                            child: const Text('Mengerti & Ubah Nama'),
+                          ),
+                        ],
+                      ),
+                    );
+                  }
+                  return;
+                }
+
                 Navigator.pop(ctx, true);
               },
               style: ElevatedButton.styleFrom(
@@ -1788,6 +1840,32 @@ class _CustomerScreenState extends State<CustomerScreen> {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
+            if (_duplicateCustomerNames.contains(customer.name.trim().toLowerCase())) ...[
+              const SizedBox(width: 4),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFEE2E2),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: const Color(0xFFFCA5A5)),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.warning_amber_rounded, size: 10, color: Color(0xFFDC2626)),
+                    SizedBox(width: 2),
+                    Text(
+                      'Nama Ganda',
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFFDC2626),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             if (customer.washCountActive > 0) ...[
               const SizedBox(width: 6),
               Container(
@@ -2049,6 +2127,21 @@ class _CustomerScreenState extends State<CustomerScreen> {
                                   style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: Color(0xFF0F172A)),
                                 ),
                                 const Spacer(),
+                                OutlinedButton.icon(
+                                  onPressed: () => _openCouponTransferDialog(customer, activeStamps),
+                                  icon: const Icon(Icons.swap_horiz_rounded, size: 16, color: Color(0xFFD97706)),
+                                  label: const Text(
+                                    'Transfer Kupon',
+                                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFFD97706)),
+                                  ),
+                                  style: OutlinedButton.styleFrom(
+                                    side: const BorderSide(color: Color(0xFFD97706), width: 1.2),
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                                    backgroundColor: Colors.white,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
                                 Container(
                                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                                   decoration: BoxDecoration(
@@ -2312,6 +2405,12 @@ class _CustomerScreenState extends State<CustomerScreen> {
               ),
               const SizedBox(height: 24),
 
+              // =========================================================
+              // RIWAYAT TRANSAKSI & NOTA PELANGGAN
+              // =========================================================
+              _buildCustomerOrderHistorySection(customer),
+              const SizedBox(height: 24),
+
               // Actions Buttons Row at Bottom
               Row(
                 children: [
@@ -2466,5 +2565,1074 @@ class _CustomerScreenState extends State<CustomerScreen> {
 
   String _formatDate(DateTime date) {
     return '${date.day.toString().padLeft(2, '0')}/${date.month.toString().padLeft(2, '0')}/${date.year}';
+  }
+
+  // =========================================================
+  // TRANSFER KUPON ANTAR PROFIL PELANGGAN
+  // =========================================================
+  Future<void> _openCouponTransferDialog(Customer customer, int activeStamps) async {
+    final otherCustomers = _customers.where((c) => c.id != customer.id).toList();
+    if (otherCustomers.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Belum ada pelanggan lain yang terdaftar untuk transfer kupon.'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+      return;
+    }
+
+    bool isTaking = true;
+    Customer? selectedPartner;
+    final candidateWithCoupons = otherCustomers.where((c) => c.washCountActive > 0).toList();
+    if (candidateWithCoupons.isNotEmpty) {
+      selectedPartner = candidateWithCoupons.first;
+    } else {
+      selectedPartner = otherCustomers.first;
+    }
+
+    int transferAmount = 1;
+    bool isProcessing = false;
+    String filterSearch = '';
+    final passwordController = TextEditingController();
+    bool isPasswordObscure = true;
+    String? passwordErrorMessage;
+
+    showDialog(
+      context: context,
+      builder: (dialogCtx) {
+        return StatefulBuilder(
+          builder: (sbContext, setDialogState) {
+            final sourceCustomer = isTaking ? selectedPartner : customer;
+            final destCustomer = isTaking ? customer : selectedPartner;
+
+            final int sourceAvailable = isTaking
+                ? (selectedPartner?.washCountActive ?? 0)
+                : activeStamps;
+            final int destAvailable = isTaking
+                ? activeStamps
+                : (selectedPartner?.washCountActive ?? 0);
+
+            if (sourceAvailable > 0 && transferAmount > sourceAvailable) {
+              transferAmount = sourceAvailable;
+            } else if (transferAmount < 1) {
+              transferAmount = 1;
+            }
+
+            final displayedPartners = otherCustomers.where((c) {
+              if (filterSearch.isEmpty) return true;
+              final q = filterSearch.toLowerCase();
+              return c.name.toLowerCase().contains(q) || c.phone.contains(q);
+            }).toList();
+
+            return AlertDialog(
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+              backgroundColor: Colors.white,
+              surfaceTintColor: Colors.transparent,
+              titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 12),
+              contentPadding: const EdgeInsets.symmetric(horizontal: 24),
+              actionsPadding: const EdgeInsets.fromLTRB(24, 12, 24, 24),
+              title: Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFD97706).withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const Icon(Icons.swap_horiz_rounded, color: Color(0xFFD97706), size: 24),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Transfer Kupon Cuci',
+                          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: Color(0xFF0F172A)),
+                        ),
+                        Text(
+                          'Profil Aktif: ${customer.name} ($activeStamps Kupon)',
+                          style: const TextStyle(fontSize: 12, color: Color(0xFF64748B), fontWeight: FontWeight.w500),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: 520,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Toggle Arah Transfer
+                      Container(
+                        padding: const EdgeInsets.all(4),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF1F5F9),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: InkWell(
+                                onTap: () {
+                                  setDialogState(() {
+                                    isTaking = true;
+                                    transferAmount = 1;
+                                  });
+                                },
+                                borderRadius: BorderRadius.circular(10),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(vertical: 10),
+                                  decoration: BoxDecoration(
+                                    color: isTaking ? Colors.white : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(10),
+                                    boxShadow: isTaking
+                                        ? [BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 4, offset: const Offset(0, 1))]
+                                        : [],
+                                  ),
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      Icon(
+                                        Icons.call_received_rounded,
+                                        size: 16,
+                                        color: isTaking ? const Color(0xFFD97706) : const Color(0xFF64748B),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        'Ambil dari Profil Lain',
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 12.5,
+                                          color: isTaking ? const Color(0xFFD97706) : const Color(0xFF64748B),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Expanded(
+                              child: InkWell(
+                                onTap: () {
+                                  setDialogState(() {
+                                    isTaking = false;
+                                    transferAmount = 1;
+                                  });
+                                },
+                                borderRadius: BorderRadius.circular(10),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(vertical: 10),
+                                  decoration: BoxDecoration(
+                                    color: !isTaking ? Colors.white : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(10),
+                                    boxShadow: !isTaking
+                                        ? [BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 4, offset: const Offset(0, 1))]
+                                        : [],
+                                  ),
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      Icon(
+                                        Icons.call_made_rounded,
+                                        size: 16,
+                                        color: !isTaking ? const Color(0xFF2563EB) : const Color(0xFF64748B),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        'Kirim ke Profil Lain',
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 12.5,
+                                          color: !isTaking ? const Color(0xFF2563EB) : const Color(0xFF64748B),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+
+                      Text(
+                        isTaking ? 'Pilih Pelanggan Sumber (Yang kuponnya diambil):' : 'Pilih Pelanggan Tujuan (Yang menerima kupon):',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF0F172A)),
+                      ),
+                      const SizedBox(height: 8),
+
+                      TextField(
+                        decoration: InputDecoration(
+                          hintText: 'Cari nama atau nomor HP pelanggan...',
+                          hintStyle: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                          prefixIcon: const Icon(Icons.search_rounded, size: 18, color: Color(0xFF94A3B8)),
+                          contentPadding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFCBD5E1))),
+                          enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFE2E8F0))),
+                          focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFF2563EB))),
+                          filled: true,
+                          fillColor: const Color(0xFFF8FAFC),
+                        ),
+                        onChanged: (val) {
+                          setDialogState(() {
+                            filterSearch = val;
+                          });
+                        },
+                      ),
+                      const SizedBox(height: 8),
+
+                      Container(
+                        height: 150,
+                        decoration: BoxDecoration(
+                          border: Border.all(color: const Color(0xFFE2E8F0)),
+                          borderRadius: BorderRadius.circular(10),
+                          color: Colors.white,
+                        ),
+                        child: displayedPartners.isEmpty
+                            ? const Center(
+                                child: Text('Tidak ada pelanggan ditemukan', style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8))),
+                              )
+                            : ListView.separated(
+                                itemCount: displayedPartners.length,
+                                separatorBuilder: (_, __) => const Divider(height: 1, color: Color(0xFFF1F5F9)),
+                                itemBuilder: (ctx, idx) {
+                                  final p = displayedPartners[idx];
+                                  final isSelected = selectedPartner?.id == p.id;
+                                  return InkWell(
+                                    onTap: () {
+                                      setDialogState(() {
+                                        selectedPartner = p;
+                                        transferAmount = 1;
+                                      });
+                                    },
+                                    child: Container(
+                                      color: isSelected ? const Color(0xFFEFF6FF) : Colors.transparent,
+                                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                      child: Row(
+                                        children: [
+                                          CircleAvatar(
+                                            radius: 14,
+                                            backgroundColor: isSelected ? const Color(0xFF2563EB) : const Color(0xFFE2E8F0),
+                                            child: Text(
+                                              p.name.isNotEmpty ? p.name[0].toUpperCase() : '?',
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.bold,
+                                                color: isSelected ? Colors.white : const Color(0xFF475569),
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 10),
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  p.name,
+                                                  style: TextStyle(
+                                                    fontWeight: isSelected ? FontWeight.w900 : FontWeight.w600,
+                                                    fontSize: 13,
+                                                    color: isSelected ? const Color(0xFF1E40AF) : const Color(0xFF0F172A),
+                                                  ),
+                                                ),
+                                                Text(
+                                                  p.phone.isNotEmpty ? p.phone : 'Tanpa No. HP',
+                                                  style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                            decoration: BoxDecoration(
+                                              color: p.washCountActive > 0 ? const Color(0xFFFEF3C7) : const Color(0xFFF1F5F9),
+                                              borderRadius: BorderRadius.circular(8),
+                                            ),
+                                            child: Text(
+                                              '${p.washCountActive} Kupon',
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.bold,
+                                                color: p.washCountActive > 0 ? const Color(0xFFB45309) : const Color(0xFF94A3B8),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                      ),
+                      const SizedBox(height: 16),
+
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text(
+                            'Jumlah Kupon yang Ditransfer:',
+                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF0F172A)),
+                          ),
+                          Text(
+                            'Maksimal: $sourceAvailable Kupon',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.bold,
+                              color: sourceAvailable > 0 ? const Color(0xFF047857) : Colors.redAccent,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+
+                      if (sourceAvailable <= 0)
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFEF2F2),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: const Color(0xFFFECACA)),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.warning_amber_rounded, size: 16, color: Colors.redAccent),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  isTaking
+                                      ? 'Pelanggan sumber (${selectedPartner?.name ?? "Partner"}) memiliki 0 kupon aktif. Tidak ada kupon yang dapat diambil.'
+                                      : 'Profil ini (${customer.name}) memiliki 0 kupon aktif. Tidak ada kupon yang dapat dikirim.',
+                                  style: const TextStyle(fontSize: 11.5, color: Colors.redAccent, fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      else ...[
+                        Row(
+                          children: [
+                            IconButton.filled(
+                              onPressed: transferAmount > 1
+                                  ? () {
+                                      setDialogState(() {
+                                        transferAmount--;
+                                      });
+                                    }
+                                  : null,
+                              icon: const Icon(Icons.remove_rounded, size: 18),
+                              style: IconButton.styleFrom(
+                                backgroundColor: const Color(0xFFF1F5F9),
+                                foregroundColor: const Color(0xFF0F172A),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFF8FAFC),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: const Color(0xFFCBD5E1)),
+                              ),
+                              child: Text(
+                                '$transferAmount',
+                                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: Color(0xFF0F172A)),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            IconButton.filled(
+                              onPressed: transferAmount < sourceAvailable
+                                  ? () {
+                                      setDialogState(() {
+                                        transferAmount++;
+                                      });
+                                    }
+                                  : null,
+                              icon: const Icon(Icons.add_rounded, size: 18),
+                              style: IconButton.styleFrom(
+                                backgroundColor: const Color(0xFFF1F5F9),
+                                foregroundColor: const Color(0xFF0F172A),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            ActionChip(
+                              label: const Text('1', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
+                              onPressed: sourceAvailable >= 1
+                                  ? () => setDialogState(() => transferAmount = 1)
+                                  : null,
+                            ),
+                            const SizedBox(width: 6),
+                            if (sourceAvailable >= 2) ...[
+                              ActionChip(
+                                label: const Text('2', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
+                                onPressed: () => setDialogState(() => transferAmount = 2),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            if (sourceAvailable >= 5) ...[
+                              ActionChip(
+                                label: const Text('5', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
+                                onPressed: () => setDialogState(() => transferAmount = 5),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            ActionChip(
+                              label: const Text('Semua', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
+                              backgroundColor: const Color(0xFFFEF3C7),
+                              onPressed: () => setDialogState(() => transferAmount = sourceAvailable),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 16),
+
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF8FAFC),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: const Color(0xFFE2E8F0)),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'Pratinjau Saldo Kupon Setelah Transfer:',
+                                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF64748B)),
+                              ),
+                              const SizedBox(height: 8),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'Sumber: ${sourceCustomer?.name ?? "-"}',
+                                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFFB91C1C)),
+                                        ),
+                                        Text(
+                                          '$sourceAvailable ➔ ${sourceAvailable - transferAmount} Kupon',
+                                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const Icon(Icons.arrow_forward_rounded, color: Color(0xFF94A3B8), size: 18),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.end,
+                                      children: [
+                                        Text(
+                                          'Tujuan: ${destCustomer?.name ?? "-"}',
+                                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF047857)),
+                                        ),
+                                        Text(
+                                          '$destAvailable ➔ ${destAvailable + transferAmount} Kupon',
+                                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+
+                        // Section Otorisasi Keamanan Admin (Validasi Backend)
+                        Container(
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFFFBEB),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: const Color(0xFFFCD34D)),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.all(6),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFD97706).withValues(alpha: 0.15),
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                    child: const Icon(Icons.shield_rounded, size: 16, color: Color(0xFFD97706)),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  const Text(
+                                    'Otorisasi Keamanan Admin (Validasi Backend)',
+                                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5, color: Color(0xFF92400E)),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              const Text(
+                                'Demi keamanan saldo loyalti pelanggan, pemindahan kupon wajib divalidasi dengan password admin melalui server backend.',
+                                style: TextStyle(fontSize: 11, color: Color(0xFFB45309)),
+                              ),
+                              const SizedBox(height: 12),
+                              TextField(
+                                controller: passwordController,
+                                obscureText: isPasswordObscure,
+                                decoration: InputDecoration(
+                                  labelText: 'Password Admin *',
+                                  labelStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF78350F)),
+                                  hintText: 'Masukkan password admin...',
+                                  hintStyle: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                                  prefixIcon: const Icon(Icons.lock_outline_rounded, size: 18, color: Color(0xFFD97706)),
+                                  suffixIcon: IconButton(
+                                    icon: Icon(
+                                      isPasswordObscure ? Icons.visibility_off_outlined : Icons.visibility_outlined,
+                                      size: 18,
+                                      color: const Color(0xFF64748B),
+                                    ),
+                                    onPressed: () {
+                                      setDialogState(() {
+                                        isPasswordObscure = !isPasswordObscure;
+                                      });
+                                    },
+                                  ),
+                                  errorText: passwordErrorMessage,
+                                  errorMaxLines: 2,
+                                  contentPadding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+                                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFFCD34D))),
+                                  enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFFCD34D))),
+                                  focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFD97706), width: 1.5)),
+                                  filled: true,
+                                  fillColor: Colors.white,
+                                ),
+                                onChanged: (_) {
+                                  if (passwordErrorMessage != null) {
+                                    setDialogState(() => passwordErrorMessage = null);
+                                  }
+                                },
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: isProcessing ? null : () => Navigator.of(dialogCtx).pop(),
+                  child: const Text('Batal', style: TextStyle(color: Color(0xFF64748B), fontWeight: FontWeight.bold)),
+                ),
+                ElevatedButton.icon(
+                  onPressed: (isProcessing || selectedPartner == null || sourceAvailable <= 0 || transferAmount <= 0 || transferAmount > sourceAvailable)
+                      ? null
+                      : () async {
+                          final pwd = passwordController.text.trim();
+                          if (pwd.isEmpty) {
+                            setDialogState(() {
+                              passwordErrorMessage = 'Password admin wajib diisi untuk otorisasi transfer kupon.';
+                            });
+                            return;
+                          }
+
+                          setDialogState(() {
+                            isProcessing = true;
+                            passwordErrorMessage = null;
+                          });
+
+                          final fromId = isTaking ? selectedPartner!.id! : customer.id!;
+                          final toId = isTaking ? customer.id! : selectedPartner!.id!;
+
+                          // 1. Eksekusi dan validasi via Backend API
+                          final backendRes = await MachineStatusService.instance.transferCustomerCouponsBackend(
+                            fromCustomerId: fromId,
+                            toCustomerId: toId,
+                            amount: transferAmount,
+                            password: pwd,
+                          );
+
+                          if (backendRes['success'] != true) {
+                            setDialogState(() {
+                              isProcessing = false;
+                              passwordErrorMessage = backendRes['error'] ?? 'Otorisasi gagal atau password admin salah.';
+                            });
+                            return;
+                          }
+
+                          // 2. Berhasil divalidasi dan ditransfer via backend!
+                          if (dialogCtx.mounted) {
+                            Navigator.of(dialogCtx).pop();
+                          }
+                          if (mounted) {
+                            await _loadCustomers();
+                            if (mounted) {
+                              final info = backendRes['data'] as Map<String, dynamic>?;
+                              final fromName = info?['from_name'] ?? (isTaking ? selectedPartner!.name : customer.name);
+                              final toName = info?['to_name'] ?? (isTaking ? customer.name : selectedPartner!.name);
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    'Berhasil transfer $transferAmount kupon dari $fromName ke $toName (Tervalidasi Backend)!',
+                                  ),
+                                  backgroundColor: const Color(0xFF10B981),
+                                ),
+                              );
+                            }
+                          }
+                        },
+                  icon: isProcessing
+                      ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                      : const Icon(Icons.check_rounded, size: 16, color: Colors.white),
+                  label: Text(
+                    isProcessing ? 'Memvalidasi Backend...' : 'Konfirmasi Transfer Kupon',
+                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFFD97706),
+                    disabledBackgroundColor: Colors.grey[300],
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    elevation: 0,
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  // =========================================================
+  // SEKSI RIWAYAT TRANSAKSI & NOTA PELANGGAN
+  // =========================================================
+  Widget _buildCustomerOrderHistorySection(Customer customer) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFCBD5E1)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Header Seksi
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF2563EB).withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Icon(Icons.receipt_long_rounded, color: Color(0xFF2563EB), size: 18),
+              ),
+              const SizedBox(width: 10),
+              const Text(
+                'Riwayat Transaksi & Nota Pelanggan',
+                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14, color: Color(0xFF0F172A)),
+              ),
+              const Spacer(),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF2563EB).withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  '${_selectedCustomerOrders.length} Nota Terdata',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 11.5,
+                    color: Color(0xFF1D4ED8),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+
+          // Daftar Nota Pelanggan
+          if (_selectedCustomerOrders.isEmpty)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Column(
+                children: [
+                  Icon(Icons.receipt_outlined, size: 36, color: Colors.grey[400]),
+                  const SizedBox(height: 10),
+                  const Text(
+                    'Belum Ada Riwayat Transaksi',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF475569)),
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Pelanggan ini belum memiliki riwayat nota atau transaksi laundry.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                  ),
+                ],
+              ),
+            )
+          else
+            Column(
+              children: _selectedCustomerOrders.map((order) {
+                return Container(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.02),
+                        blurRadius: 6,
+                        offset: const Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Header Kartu: ID Nota, Tanggal, Badge Status
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF0F172A),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              '#${order.id}',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w900,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            DateFormat('dd MMM yyyy, HH:mm').format(order.orderDate.toLocal()),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: Color(0xFF64748B),
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const Spacer(),
+                          _buildOrderStatusBadge(order.status),
+                          const SizedBox(width: 6),
+                          _buildPaymentStatusBadge(order),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      const Divider(height: 1, color: Color(0xFFF1F5F9)),
+                      const SizedBox(height: 10),
+
+                      // Daftar Layanan/Item
+                      ...order.items.map((item) {
+                        final cleanNote = TubNoteHelper.cleanCustomerNote(item.note);
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${item.quantity}x ',
+                                style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5, color: Color(0xFF2563EB)),
+                              ),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      item.itemName,
+                                      style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5, color: Color(0xFF1E293B)),
+                                    ),
+                                    if (cleanNote.isNotEmpty)
+                                      Text(
+                                        'Catatan: $cleanNote',
+                                        style: const TextStyle(fontSize: 11, color: Color(0xFF64748B), fontStyle: FontStyle.italic),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              Text(
+                                item.price == 0 ? 'Gratis' : formatRp(item.price * item.quantity),
+                                style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12, color: Color(0xFF334155)),
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+                      const SizedBox(height: 8),
+                      const Divider(height: 1, color: Color(0xFFF1F5F9)),
+                      const SizedBox(height: 10),
+
+                      // Footer Kartu: Total Tagihan & Tombol Aksi
+                      Row(
+                        children: [
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'Total Transaksi:',
+                                style: TextStyle(fontSize: 11, color: Color(0xFF64748B), fontWeight: FontWeight.w500),
+                              ),
+                              Text(
+                                formatRp(order.totalAmount),
+                                style: const TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w900,
+                                  color: Color(0xFF0F172A),
+                                ),
+                              ),
+                              if (!order.isPaid && order.paidAmount > 0)
+                                Text(
+                                  'DP: ${formatRp(order.paidAmount)} (Sisa: ${formatRp(order.totalAmount - order.paidAmount)})',
+                                  style: const TextStyle(fontSize: 11, color: Color(0xFFD97706), fontWeight: FontWeight.bold),
+                                ),
+                            ],
+                          ),
+                          const Spacer(),
+                          // Tombol Lihat & Cetak Struk
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (context) => ReceiptScreen(
+                                    order: order,
+                                    isPaid: order.isPaid,
+                                    paymentMethod: order.paymentMethod,
+                                    paidAmount: order.paidAmount,
+                                    autoPrint: false,
+                                  ),
+                                ),
+                              );
+                            },
+                            icon: const Icon(Icons.receipt_long_rounded, size: 15, color: Color(0xFF2563EB)),
+                            label: const Text(
+                              'Buka Struk',
+                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF2563EB)),
+                            ),
+                            style: OutlinedButton.styleFrom(
+                              side: const BorderSide(color: Color(0xFF2563EB), width: 1.2),
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                              backgroundColor: Colors.white,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          // Tombol Kirim Struk WA
+                          ElevatedButton.icon(
+                            onPressed: (customer.phone.isNotEmpty || (order.customerPhone?.isNotEmpty ?? false))
+                                ? () => _sendDirectWhatsAppReceipt(order, customer)
+                                : null,
+                            icon: const Icon(Icons.chat_rounded, size: 15, color: Colors.white),
+                            label: const Text(
+                              'Kirim WA',
+                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.white),
+                            ),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF10B981),
+                              disabledBackgroundColor: Colors.grey[300],
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                              elevation: 0,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                );
+              }).toList(),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOrderStatusBadge(String status) {
+    Color bg;
+    Color fg;
+    String label;
+    switch (status.toLowerCase()) {
+      case 'selesai':
+      case 'completed':
+      case 'sukses':
+        bg = const Color(0xFF10B981).withValues(alpha: 0.12);
+        fg = const Color(0xFF047857);
+        label = 'SELESAI';
+        break;
+      case 'proses':
+      case 'sedang proses':
+      case 'cuci':
+      case 'pengering':
+      case 'gosok':
+        bg = const Color(0xFF2563EB).withValues(alpha: 0.12);
+        fg = const Color(0xFF1D4ED8);
+        label = 'PROSES';
+        break;
+      case 'batal':
+      case 'cancelled':
+      case 'dibatalkan':
+        bg = const Color(0xFFEF4444).withValues(alpha: 0.12);
+        fg = const Color(0xFFB91C1C);
+        label = 'BATAL';
+        break;
+      default:
+        bg = const Color(0xFFF59E0B).withValues(alpha: 0.12);
+        fg = const Color(0xFFB45309);
+        label = status.toUpperCase();
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: fg),
+      ),
+    );
+  }
+
+  Widget _buildPaymentStatusBadge(Order order) {
+    Color bg;
+    Color fg;
+    String label;
+    if (order.isPaid || order.paidAmount >= order.totalAmount) {
+      bg = const Color(0xFF10B981).withValues(alpha: 0.12);
+      fg = const Color(0xFF047857);
+      label = 'LUNAS';
+    } else if (order.paidAmount > 0) {
+      bg = const Color(0xFFF59E0B).withValues(alpha: 0.12);
+      fg = const Color(0xFFB45309);
+      label = 'CICILAN';
+    } else {
+      bg = const Color(0xFFEF4444).withValues(alpha: 0.12);
+      fg = const Color(0xFFB91C1C);
+      label = 'BELUM BAYAR';
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: fg),
+      ),
+    );
+  }
+
+  Future<void> _sendDirectWhatsAppReceipt(Order order, Customer customer) async {
+    final phone = order.customerPhone?.trim().isNotEmpty == true
+        ? order.customerPhone!.trim()
+        : customer.phone.trim();
+
+    if (phone.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Nomor WhatsApp pelanggan belum diatur.')),
+      );
+      return;
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final bizName = prefs.getString('biz_name')?.trim();
+      final displayBizName = (bizName != null && bizName.isNotEmpty) ? bizName : 'Smart Laundry';
+
+      final d = order.orderDate;
+      final dateStr = '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
+
+      String statusBayar = 'BELUM LUNAS';
+      if (order.isPaid || order.paidAmount >= order.totalAmount) {
+        statusBayar = 'LUNAS';
+      } else if (order.paidAmount > 0) {
+        statusBayar = 'BELUM LUNAS (DP: ${formatRp(order.paidAmount)}, Sisa: ${formatRp(order.totalAmount - order.paidAmount)})';
+      }
+
+      final buffer = StringBuffer();
+      buffer.writeln("=========================");
+      buffer.writeln("   *$displayBizName*");
+      buffer.writeln("=========================");
+      buffer.writeln("Halo Kak *${customer.name}*, berikut adalah rincian pesanan cuci Kakak:\n");
+      buffer.writeln("*Nota #${order.id}* - _($dateStr)_");
+      buffer.writeln("---------------------------------");
+      buffer.writeln("*DETAIL LAYANAN:*");
+
+      for (var item in order.items) {
+        if (item.price == 0) {
+          buffer.writeln("- *${item.itemName}* -> *Rp 0 (Gratis)*");
+        } else if (item.quantity == 1) {
+          buffer.writeln("- *${item.itemName}* -> *${formatRp(item.price)}*");
+        } else {
+          buffer.writeln("- *${item.itemName}* -> *${item.quantity} x ${formatRp(item.price)}* = *${formatRp(item.price * item.quantity)}*");
+        }
+        final cleanNote = TubNoteHelper.cleanCustomerNote(item.note);
+        if (cleanNote.isNotEmpty) {
+          buffer.writeln("  _Catatan: ${cleanNote}_");
+        }
+      }
+
+      buffer.writeln("---------------------------------");
+      buffer.writeln("*TOTAL TAGIHAN:* *${formatRp(order.totalAmount)}*");
+      buffer.writeln("*STATUS PEMBAYARAN:* *$statusBayar*");
+      buffer.writeln("---------------------------------");
+      buffer.writeln("*INFORMASI:* Cucian Kakak ditangani secara higienis dan cermat di $displayBizName.");
+      buffer.writeln("=========================");
+      buffer.writeln("Terima kasih telah mempercayakan pakaian Kakak kepada kami.");
+
+      final res = await MachineStatusService.instance.sendCustomWa(
+        phone: phone,
+        message: buffer.toString(),
+      );
+
+      if (mounted) {
+        if (res['success'] == true) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Nota #${order.id} berhasil dikirim ke WhatsApp $phone!'),
+              backgroundColor: const Color(0xFF10B981),
+            ),
+          );
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Gagal mengirim WhatsApp: ${res['error'] ?? 'Layanan WA offline'}'),
+              backgroundColor: Colors.redAccent,
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error: $e'), backgroundColor: Colors.redAccent),
+        );
+      }
+    }
   }
 }

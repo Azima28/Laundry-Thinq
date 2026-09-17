@@ -156,12 +156,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       statusColor: const Color(0xFF0D9488),
                       route: '/backup_settings',
                     ),
+                  if (_isAdmin)
+                    _SettingsItemData(
+                      title: 'Terminal Debug & Log Real-Time',
+                      description: 'Live stream console Python, audit Bardi LAN & LG PAT',
+                      icon: Icons.terminal_rounded,
+                      color: const Color(0xFF0F172A),
+                      statusBadge: 'Live Stream',
+                      statusColor: const Color(0xFF10B981),
+                      route: '/debug_console',
+                    ),
                   _SettingsItemData(
                     title: 'Tentang Aplikasi & Diagnostik',
                     description: 'Status server kasir, lisensi aplikasi, dan informasi versi',
                     icon: Icons.info_outline_rounded,
                     color: const Color(0xFF64748B),
-                    statusBadge: 'v2.4.0 Desktop',
+                    statusBadge: 'v2.6.5 Desktop',
                     statusColor: const Color(0xFF64748B),
                     route: null,
                     onTap: () => _showAboutDialog(context),

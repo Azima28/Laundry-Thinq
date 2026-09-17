@@ -23,6 +23,7 @@ import 'screens/admin/payment_settings_screen.dart';
 import 'screens/admin/laundry_settings_screen.dart';
 import 'screens/admin/hubungi_pelanggan_screen.dart';
 import 'screens/admin/pengeluaran_screen.dart';
+import 'screens/admin/debug_console_screen.dart';
 import 'screens/history/global_history_screen.dart';
 import 'screens/auth/check_role.dart';
 import 'screens/machines/mesin_cuci_screen.dart';
@@ -32,6 +33,7 @@ import 'services/backend_services_manager.dart';
 import 'services/qris_polling_service.dart';
 import 'screens/machines/mesin_pengering_screen.dart';
 import 'database/models/database_helper.dart';
+import 'database/models/user_model.dart';
 import 'transactions/user_repository.dart';
 import 'utils/globals.dart';
 import 'package:flutter_native_splash/flutter_native_splash.dart';
@@ -149,7 +151,10 @@ class MyApp extends StatelessWidget {
         '/': (context) => LoginScreen(),
         '/setup_wizard': (context) => const SetupWizardScreen(),
         '/check_role': (context) => CheckRolePage(),
-        '/dashboard': (context) => DashboardPage(),
+        '/dashboard': (context) {
+          final user = ModalRoute.of(context)?.settings.arguments as UserModel?;
+          return DashboardPage(user: user);
+        },
         '/admin_dashboard': (context) => AdminDashboard(),
         '/pesan': (context) => PesanPage(),
         '/pesan_gosok': (context) => PesanGosokPage(),
@@ -318,6 +323,7 @@ class MyApp extends StatelessWidget {
         '/hubungi_pelanggan': (context) => const HubungiPelangganScreen(),
         '/pengeluaran': (context) => const PengeluaranScreen(),
         '/restock': (context) => const RestockScreen(),
+        '/debug_console': (context) => const DebugConsoleScreen(),
       },
     );
   }

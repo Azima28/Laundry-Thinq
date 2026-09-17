@@ -69,9 +69,10 @@ class _HubungiPelangganScreenState extends State<HubungiPelangganScreen> {
 
         for (var item in order.items) {
           String name = item.itemName.toLowerCase();
-          bool hasCuci = item.machineType == 'cuci' || name.contains('cuci') || name.contains('wash');
-          bool hasPengering = item.machineType == 'pengering' || name.contains('kering') || name.contains('pengering') || name.contains('dry');
-          
+          bool isPaket = item.machineType == 'paket_cuci_kering';
+          bool hasCuci = isPaket || item.machineType == 'cuci' || name.contains('cuci') || name.contains('wash');
+          bool hasPengering = isPaket || item.machineType == 'pengering' || name.contains('kering') || name.contains('pengering') || name.contains('dry');
+
           if (hasCuci && hasPengering) {
             totalWashingDryingQty += (item.quantity * 2);
           } else if (hasCuci || hasPengering) {
@@ -134,8 +135,9 @@ class _HubungiPelangganScreenState extends State<HubungiPelangganScreen> {
     int totalWashingDryingQty = 0;
     for (var item in order.items) {
       String name = item.itemName.toLowerCase();
-      bool hasCuci = item.machineType == 'cuci' || name.contains('cuci') || name.contains('wash');
-      bool hasPengering = item.machineType == 'pengering' || name.contains('kering') || name.contains('pengering') || name.contains('dry');
+      bool isPaket = item.machineType == 'paket_cuci_kering';
+      bool hasCuci = isPaket || item.machineType == 'cuci' || name.contains('cuci') || name.contains('wash');
+      bool hasPengering = isPaket || item.machineType == 'pengering' || name.contains('kering') || name.contains('pengering') || name.contains('dry');
       if (hasCuci || hasPengering) {
         totalWashingDryingQty += item.quantity;
       }
