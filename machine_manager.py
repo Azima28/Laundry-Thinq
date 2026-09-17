@@ -52,8 +52,8 @@ def has_pending_items_in_orders(phone, name):
         # Normalize phone
         normalized_phone = wa_bridge._normalize_phone(phone) if phone else None
         
-        # Get all orders that are not completed
-        cursor.execute("SELECT id, customer_phone, customer_name FROM orders WHERE LOWER(status) != 'completed'")
+        # Get all orders that are not completed, not bypassed, and not cancelled
+        cursor.execute("SELECT id, customer_phone, customer_name FROM orders WHERE LOWER(status) NOT IN ('completed', 'bypass clear', 'cancelled')")
         orders = cursor.fetchall()
         
         matching_order_ids = []
@@ -101,20 +101,20 @@ def has_pending_items_in_orders(phone, name):
             if (total_wash + total_dry) == 0:
                 continue
 
-            # Count successful usages in history separated by cuci and dry
+            # Count resolved usages in history separated by cuci and dry (including Bypass Clear)
             cursor.execute("""
                 SELECT COUNT(*) FROM machine_usage_history muh
                 LEFT JOIN machines m ON muh.machine_id = m.id
-                WHERE muh.order_id = ? AND muh.status = 'Success'
-                AND (m.machine_type = 'cuci' OR muh.machine_name LIKE '%cuci%' OR muh.machine_name LIKE '%wash%')
+                WHERE muh.order_id = ? AND muh.status IN ('Success', 'Bypass Clear')
+                AND (m.machine_type = 'cuci' OR muh.machine_name LIKE '%cuci%' OR muh.machine_name LIKE '%wash%' OR muh.machine_name LIKE '%Bypass Clear (Cuci)%')
             """, (order_id,))
             used_wash = cursor.fetchone()[0] or 0
 
             cursor.execute("""
                 SELECT COUNT(*) FROM machine_usage_history muh
                 LEFT JOIN machines m ON muh.machine_id = m.id
-                WHERE muh.order_id = ? AND muh.status = 'Success'
-                AND (m.machine_type = 'pengering' OR muh.machine_name LIKE '%kering%' OR muh.machine_name LIKE '%pengering%' OR muh.machine_name LIKE '%dry%')
+                WHERE muh.order_id = ? AND muh.status IN ('Success', 'Bypass Clear')
+                AND (m.machine_type = 'pengering' OR muh.machine_name LIKE '%kering%' OR muh.machine_name LIKE '%pengering%' OR muh.machine_name LIKE '%dry%' OR muh.machine_name LIKE '%Bypass Clear (Pengering)%')
             """, (order_id,))
             used_dry = cursor.fetchone()[0] or 0
 
@@ -432,12 +432,12 @@ def on_thinq_state_change(entity_id, new_run_state, remain_time_str, is_complete
             p1 = int(parts[1].strip())
             if p0 == 0:
                 remain_minutes = p1
-            elif p0 in (1, 2, 3) and p1 == 0:
-                remain_minutes = p0
-            elif p0 <= 3 and p1 <= 59:
-                remain_minutes = p0
             else:
-                remain_minutes = p0 * 60 + p1
+                rem_sec_active = get_remaining_seconds(entity_id)
+                if rem_sec_active > 0:
+                    remain_minutes = (rem_sec_active + 59) // 60
+                else:
+                    remain_minutes = p0 * 60 + p1
     except:
         pass
 
@@ -447,13 +447,11 @@ def on_thinq_state_change(entity_id, new_run_state, remain_time_str, is_complete
 
     should_send_completion = False
     if not wa_completion_sent:
-        is_last = is_last_machine_for_customer(entity_id)
         if is_completed:
-            should_send_completion = is_last
+            should_send_completion = True
         elif is_running and new_run_state.lower() != "pause" and remain_minutes <= 3 and remain_minutes > 0:
-            should_send_completion = is_last
-            if is_last:
-                print(f"[WA] Machine {entity_id} has <=3 min remaining ({remain_time_str}), sending early completion WA (last machine)")
+            should_send_completion = True
+            print(f"[WA] Machine {entity_id} has <=3 min remaining ({remain_time_str}), sending early completion WA")
 
     if should_send_completion and customer_phone:
         print(f"[WA] Sending completion WA for {entity_id} to {customer_phone}")
@@ -466,19 +464,25 @@ def on_thinq_state_change(entity_id, new_run_state, remain_time_str, is_complete
         ).start()
 
         # Mark as WA sent — do NOT release machine
-        # Machine stays with customer name + "wa_sent" badge until kasir replaces
+        # Machine stays with customer name + "wa_sent" badge until kasir replaces or completes
         with state_transitions_lock:
             if entity_id in state_transitions:
                 state_transitions[entity_id]["wa_completion_sent"] = True
-                
+
     # Update SSE display state if ThinQ completed
     if is_completed:
-        # Clear the active timer from memory and release online machine back to Ready / Idle
-        _release_machine(entity_id)
-        output = f"{entity_id}|Ready|Idle|--:--|-|-|0|-"
+        # Clear the active timer from memory so status becomes 'ready' for next cycle
+        with machine_status_lock:
+            if entity_id in machine_status:
+                del machine_status[entity_id]
+        database.remove_active_timer(entity_id)
+
+        # Retain customer name and mark completed flag as 1 so Flutter cards show "Selesai (WA Terkirim)"
+        cust_name_str = customer_name if customer_name else "-"
+        output = f"{entity_id}|Ready|Completed|0:00|-|-|1|{cust_name_str}"
         lg_manager.latest_state[entity_id] = output
         broadcast(output)
-    
+
     # Update last state
     with state_transitions_lock:
         if entity_id in state_transitions:
@@ -658,6 +662,18 @@ def _start_countdown_broadcast(entity_id, end_time, duration_minutes=5):
                     state = f"{ent}|Ready|Completed|--:--|-|-|1|{cust_name_str}"
                     lg_manager.latest_state[ent] = state
                     broadcast(state)
+
+                    # Trigger WA completion notification for the finished offline wash cycle
+                    cust_phone = cust_info.get("phone") if cust_info else None
+                    if cust_phone:
+                        threading.Thread(
+                            target=wa_bridge.send_wa_cucian_selesai,
+                            args=(cust_phone, cust_name or "Pelanggan", ent),
+                            daemon=True
+                        ).start()
+                        with state_transitions_lock:
+                            if ent in state_transitions:
+                                state_transitions[ent]["wa_completion_sent"] = True
                 else:
                     print(f"[LG] Booking window expired for {ent}. Setting Ready without WA selesai.")
                     _expire_booking(ent)
@@ -1017,15 +1033,11 @@ def finish_and_notify(entity_id, send_wa=True, wa_message=None, customer_phone=N
                 daemon=True
             ).start()
         else:
-            is_last = is_last_machine_for_customer(entity_id)
-            if is_last:
-                threading.Thread(
-                    target=wa_bridge.send_wa_cucian_selesai,
-                    args=(target_phone, customer_name, entity_id),
-                    daemon=True
-                ).start()
-            else:
-                print(f"[Monitor] Skipping automated WA selesai for {entity_id} because customer {customer_name} still has other active/pending machines.")
+            threading.Thread(
+                target=wa_bridge.send_wa_cucian_selesai,
+                args=(target_phone, customer_name, entity_id),
+                daemon=True
+            ).start()
 
     database.log_usage(entity_id, "MONITOR_STOP", source='kasir')
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1069,15 +1081,11 @@ def replace_customer(entity_id, new_customer_name, new_customer_phone=None,
                 daemon=True
             ).start()
         else:
-            is_last = is_last_machine_for_customer(entity_id)
-            if is_last:
-                threading.Thread(
-                    target=wa_bridge.send_wa_cucian_selesai,
-                    args=(prev_phone, prev_name or "Pelanggan", entity_id),
-                    daemon=True
-                ).start()
-            else:
-                print(f"[Monitor] Skipping automated WA selesai for previous customer {prev_name} on {entity_id} because they still have other active/pending machines.")
+            threading.Thread(
+                target=wa_bridge.send_wa_cucian_selesai,
+                args=(prev_phone, prev_name or "Pelanggan", entity_id),
+                daemon=True
+            ).start()
 
     database.log_usage(entity_id, "CUSTOMER_REPLACE", source='kasir')
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

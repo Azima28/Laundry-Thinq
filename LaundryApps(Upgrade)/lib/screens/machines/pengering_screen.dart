@@ -2060,8 +2060,8 @@ class _PengeringContentState extends State<PengeringContent> {
         (newOrder.customerPhone == null ||
             newOrder.customerPhone!.trim().isEmpty);
 
-    // WA options: Only default to ON if this is the genuine final cycle to finish
-    bool sendWa = isFinalCycle && !waSent;
+    // WA options: Default to ON if WA completion hasn't been sent yet for this machine
+    bool sendWa = !waSent;
     bool isCustomMessage = false;
 
     final prefs = await SharedPreferences.getInstance();
@@ -2416,10 +2416,8 @@ class _PengeringContentState extends State<PengeringContent> {
                                                   ),
                                                   Text(
                                                     sendWa
-                                                        ? 'Otomatis kirim pesan konfirmasi cucian selesai'
-                                                        : (isFinalCycle
-                                                            ? 'Matikan jika tidak ingin mengirim notifikasi'
-                                                            : 'Dinonaktifkan sementara (Menunggu siklus terakhir selesai)'),
+                                                        ? 'Otomatis kirim pesan konfirmasi pengeringan selesai'
+                                                        : 'Matikan jika tidak ingin mengirim notifikasi',
                                                     style: TextStyle(
                                                       fontSize: 11.5,
                                                       color: sendWa ? const Color(0xFF15803D) : const Color(0xFF64748B),
