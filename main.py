@@ -851,10 +851,10 @@ def _calculate_queue_position(current_order, target_type, all_active_orders, all
             continue
             
         cursor.execute("""
-            SELECT h.machine_name, m.machine_type, h.started_at 
+            SELECT h.machine_name, m.machine_type, h.started_at
             FROM machine_usage_history h
             LEFT JOIN machines m ON h.machine_id = m.id
-            WHERE h.order_id = ? AND h.status = 'Success'
+            WHERE h.order_id = ? AND (h.status = 'Success' OR h.status = 'Bypass Clear')
         """, (oid,))
         history = cursor.fetchall()
         
@@ -1345,10 +1345,10 @@ def api_wa_chatbot_status_cucian():
                                 o_total_kering += qty
                                 
                         cursor.execute("""
-                            SELECT h.machine_name, m.machine_type 
+                            SELECT h.machine_name, m.machine_type
                             FROM machine_usage_history h
                             LEFT JOIN machines m ON h.machine_id = m.id
-                            WHERE h.order_id = ? AND h.status = 'Success'
+                            WHERE h.order_id = ? AND (h.status = 'Success' OR h.status = 'Bypass Clear')
                         """, (oid,))
                         history = cursor.fetchall()
                         

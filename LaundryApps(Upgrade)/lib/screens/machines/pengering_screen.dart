@@ -1988,7 +1988,7 @@ class _PengeringContentState extends State<PengeringContent> {
             SELECT COUNT(*) as cnt
             FROM machine_usage_history muh
             LEFT JOIN machines m ON muh.machine_id = m.id
-            WHERE muh.order_id = ? AND muh.status = 'Success' AND (m.machine_type = 'cuci' OR muh.machine_name LIKE '%cuci%' OR muh.machine_name LIKE '%wash%')
+            WHERE muh.order_id = ? AND (muh.status = 'Success' OR muh.status = 'Bypass Clear') AND (m.machine_type = 'cuci' OR muh.machine_name LIKE '%cuci%' OR muh.machine_name LIKE '%wash%' OR muh.machine_name LIKE '%Bypass Clear (Cuci)%')
             ''',
             [orderId],
           );
@@ -1999,7 +1999,7 @@ class _PengeringContentState extends State<PengeringContent> {
             SELECT COUNT(*) as cnt
             FROM machine_usage_history muh
             LEFT JOIN machines m ON muh.machine_id = m.id
-            WHERE muh.order_id = ? AND muh.status = 'Success' AND (m.machine_type = 'pengering' OR muh.machine_name LIKE '%kering%' OR muh.machine_name LIKE '%pengering%' OR muh.machine_name LIKE '%dry%')
+            WHERE muh.order_id = ? AND (muh.status = 'Success' OR muh.status = 'Bypass Clear') AND (m.machine_type = 'pengering' OR muh.machine_name LIKE '%kering%' OR muh.machine_name LIKE '%pengering%' OR muh.machine_name LIKE '%dry%' OR muh.machine_name LIKE '%Bypass Clear (Pengering)%')
             ''',
             [orderId],
           );
@@ -3446,10 +3446,10 @@ class _PengeringContentState extends State<PengeringContent> {
         final db = await _db.database;
         final usageCount = await db.rawQuery(
           '''
-          SELECT COUNT(*) as cnt 
-          FROM machine_usage_history muh 
+          SELECT COUNT(*) as cnt
+          FROM machine_usage_history muh
           LEFT JOIN machines m ON muh.machine_id = m.id
-          WHERE muh.order_id = ? AND muh.status = 'Success' AND (m.machine_type = 'pengering' OR muh.machine_name LIKE '%pengering%' OR muh.machine_name LIKE '%dry%')
+          WHERE muh.order_id = ? AND (muh.status = 'Success' OR muh.status = 'Bypass Clear') AND (m.machine_type = 'pengering' OR muh.machine_name LIKE '%pengering%' OR muh.machine_name LIKE '%dry%' OR muh.machine_name LIKE '%Bypass Clear (Pengering)%')
           ''',
           [order.id],
         );
