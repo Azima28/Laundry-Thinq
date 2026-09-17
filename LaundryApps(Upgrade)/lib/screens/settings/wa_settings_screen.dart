@@ -23,6 +23,16 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
   String? _qrMessage;
   Timer? _qrRefreshTimer;
 
+  // Live WhatsApp Canvas Preview States
+  bool _showCanvasPreview = true;
+  String _previewMode = 'cucian_masuk'; // 'cucian_masuk', 'cucian_mulai', 'cucian_selesai', 'welcome_poll'
+  String _bizName = 'Smart Laundry';
+  int? _simulatedPollSelectedIndex;
+
+  void _onTemplateChanged() {
+    if (mounted) setState(() {});
+  }
+
   // Global & Sub-Feature Switches
   bool _waMasterEnabled = true;
   bool _waMachineNotificationsEnabled = true;
@@ -50,6 +60,10 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
   void initState() {
     super.initState();
     _testPhoneCtrl.text = '6289522584477'; // default
+    _cucianMasukController.addListener(_onTemplateChanged);
+    _cucianMulaiController.addListener(_onTemplateChanged);
+    _cucianSelesaiController.addListener(_onTemplateChanged);
+    _chatbotWelcomeController.addListener(_onTemplateChanged);
     _loadWaStatus();
     _loadTemplates();
     // Only poll WA QR/connection status while on this settings screen and waiting for scan
@@ -125,6 +139,10 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
 
   @override
   void dispose() {
+    _cucianMasukController.removeListener(_onTemplateChanged);
+    _cucianMulaiController.removeListener(_onTemplateChanged);
+    _cucianSelesaiController.removeListener(_onTemplateChanged);
+    _chatbotWelcomeController.removeListener(_onTemplateChanged);
     _qrRefreshTimer?.cancel();
     _cucianMasukController.dispose();
     _cucianMulaiController.dispose();
@@ -190,6 +208,7 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
         final bizName = prefs.getString('biz_name')?.trim() ?? 'Smart Laundry';
         if (mounted) {
           setState(() {
+            _bizName = bizName;
             _testPhoneCtrl.text = prefs.getString('wa_test_phone') ?? '6289522584477';
             _waMasterEnabled = data['wa_master_enabled'] ?? true;
             _waMachineNotificationsEnabled = data['wa_machine_notifications_enabled'] ?? true;
@@ -274,6 +293,38 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
           icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
           onPressed: () => Navigator.pop(context),
         ),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 16),
+            child: Center(
+              child: OutlinedButton.icon(
+                onPressed: () => setState(() => _showCanvasPreview = !_showCanvasPreview),
+                icon: Icon(
+                  _showCanvasPreview ? Icons.smartphone_rounded : Icons.phone_android_outlined,
+                  size: 16,
+                  color: _showCanvasPreview ? const Color(0xFF10B981) : const Color(0xFF64748B),
+                ),
+                label: Text(
+                  _showCanvasPreview ? 'Sembunyikan Kanvas' : 'Buka Kanvas Preview',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: _showCanvasPreview ? const Color(0xFF047857) : const Color(0xFF475569),
+                  ),
+                ),
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(
+                    color: _showCanvasPreview ? const Color(0xFFA7F3D0) : const Color(0xFFCBD5E1),
+                    width: 1.2,
+                  ),
+                  backgroundColor: _showCanvasPreview ? const Color(0xFFECFDF5) : Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
@@ -282,16 +333,38 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
               children: [
                 // Left Panel: Connection Manager (QR scanner)
                 Expanded(
-                  flex: 2,
-                  child: Container(
-                    padding: const EdgeInsets.all(32),
-                    decoration: const BoxDecoration(
-                      color: Colors.white,
-                      border: Border(right: BorderSide(color: Color(0xFFE2E8F0))),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
+                  flex: _showCanvasPreview ? 24 : 2,
+                  child: _buildConnectionPanel(),
+                ),
+
+                // Middle Panel: WA Message Templates & Chatbot Editor
+                Expanded(
+                  flex: _showCanvasPreview ? 46 : 3,
+                  child: _buildEditorPanel(),
+                ),
+
+                // Right Panel: Live WhatsApp Chat Canvas Preview
+                if (_showCanvasPreview)
+                  Expanded(
+                    flex: 30,
+                    child: _buildWaCanvasPreviewPanel(),
+                  ),
+              ],
+            ),
+    );
+  }
+
+  Widget _buildConnectionPanel() {
+    return Container(
+      padding: const EdgeInsets.all(32),
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        border: Border(right: BorderSide(color: Color(0xFFE2E8F0))),
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
                         const Row(
                           children: [
                             Icon(Icons.qr_code_scanner_rounded, size: 24, color: Color(0xFF0F172A)),
@@ -549,16 +622,17 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
                       ],
                     ),
                   ),
-                ),
+    );
+  }
 
-                // Right Panel: WA Message Templates Editor
-                Expanded(
-                  flex: 3,
-                  child: DefaultTabController(
-                    length: 2,
-                    child: Padding(
-                      padding: const EdgeInsets.all(28),
-                      child: Column(
+  Widget _buildEditorPanel() {
+    return DefaultTabController(
+      length: 2,
+      child: Container(
+        color: backgroundColor,
+        child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           // Master Switch Banner
@@ -853,10 +927,731 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
                       ),
                     ),
                   ),
+    );
+  }
+
+  Widget _buildWaCanvasPreviewPanel() {
+    return Container(
+      decoration: const BoxDecoration(
+        color: Color(0xFFF1F5F9),
+        border: Border(left: BorderSide(color: Color(0xFFE2E8F0))),
+      ),
+      child: Column(
+        children: [
+          // Header / Control bar
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            color: Colors.white,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.smartphone_rounded, size: 18, color: Color(0xFF0F172A)),
+                    const SizedBox(width: 8),
+                    const Text(
+                      'Live WhatsApp Canvas',
+                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: Color(0xFF0F172A)),
+                    ),
+                    const Spacer(),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFECFDF5),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: const Color(0xFFA7F3D0)),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.circle, size: 6, color: Color(0xFF10B981)),
+                          SizedBox(width: 5),
+                          Text('Real-time', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Color(0xFF065F46))),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                // Template Selector Chips
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      _previewModeChip('cucian_masuk', 'Nota Masuk', Icons.receipt_long_rounded),
+                      const SizedBox(width: 6),
+                      _previewModeChip('cucian_mulai', 'Mulai Cuci', Icons.local_laundry_service_rounded),
+                      const SizedBox(width: 6),
+                      _previewModeChip('cucian_selesai', 'Selesai Cuci', Icons.check_circle_outline_rounded),
+                      const SizedBox(width: 6),
+                      _previewModeChip('welcome_poll', 'Poll Chatbot', Icons.poll_rounded),
+                    ],
+                  ),
                 ),
               ],
             ),
+          ),
+          const Divider(height: 1, color: Color(0xFFE2E8F0)),
+
+          // Smartphone Mockup Canvas Area
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+              child: Center(
+                child: Container(
+                  width: 330,
+                  constraints: const BoxConstraints(minHeight: 520),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFEFEAE2),
+                    borderRadius: BorderRadius.circular(32),
+                    border: Border.all(color: const Color(0xFF1E293B), width: 8),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withOpacity(0.18),
+                        blurRadius: 24,
+                        offset: const Offset(0, 10),
+                      ),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        // Phone Speaker & Camera Notch
+                        Container(
+                          height: 18,
+                          color: const Color(0xFF075E54),
+                          child: Center(
+                            child: Container(
+                              width: 50,
+                              height: 4,
+                              decoration: BoxDecoration(
+                                color: Colors.white.withOpacity(0.25),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                            ),
+                          ),
+                        ),
+
+                        // WhatsApp Chat Header
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          color: const Color(0xFF075E54),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.arrow_back_rounded, size: 18, color: Colors.white),
+                              const SizedBox(width: 4),
+                              const CircleAvatar(
+                                radius: 16,
+                                backgroundColor: Color(0xFF25D366),
+                                child: Icon(Icons.store_rounded, size: 18, color: Colors.white),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Flexible(
+                                          child: Text(
+                                            _bizName.isNotEmpty ? _bizName : 'Smart Laundry',
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.bold,
+                                            ),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 3),
+                                        const Icon(Icons.verified_rounded, size: 12, color: Color(0xFF25D366)),
+                                      ],
+                                    ),
+                                    const Text(
+                                      'Akun Bisnis Resmi • Online',
+                                      style: TextStyle(color: Color(0xFFD1FAE5), fontSize: 9.5),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const Icon(Icons.videocam_rounded, size: 18, color: Colors.white),
+                              const SizedBox(width: 10),
+                              const Icon(Icons.call_rounded, size: 16, color: Colors.white),
+                              const SizedBox(width: 8),
+                              const Icon(Icons.more_vert_rounded, size: 16, color: Colors.white),
+                            ],
+                          ),
+                        ),
+
+                        // Chat Messages Body
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              // Date Pill
+                              Center(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white.withOpacity(0.9),
+                                    borderRadius: BorderRadius.circular(10),
+                                    boxShadow: [
+                                      BoxShadow(color: Colors.black.withOpacity(0.04), blurRadius: 4, offset: const Offset(0, 1)),
+                                    ],
+                                  ),
+                                  child: const Text(
+                                    'HARI INI',
+                                    style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold, color: Color(0xFF54656F)),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+
+                              // Security Notice Card
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFFFF9C4),
+                                  borderRadius: BorderRadius.circular(8),
+                                  boxShadow: [
+                                    BoxShadow(color: Colors.black.withOpacity(0.03), blurRadius: 3),
+                                  ],
+                                ),
+                                child: const Row(
+                                  children: [
+                                    Icon(Icons.lock_rounded, size: 11, color: Color(0xFF854D0E)),
+                                    SizedBox(width: 6),
+                                    Expanded(
+                                      child: Text(
+                                        'Pesan dan panggilan dienkripsi secara end-to-end.',
+                                        style: TextStyle(fontSize: 8.5, color: Color(0xFF854D0E), height: 1.2),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+
+                              // Dynamic Content based on _previewMode
+                              if (_previewMode == 'welcome_poll')
+                                _buildChatbotPollCanvas()
+                              else
+                                _buildTemplateMessageBubble(_getActiveTemplateText()),
+                            ],
+                          ),
+                        ),
+
+                        // Simulated WhatsApp Keyboard/Input Bar
+                        Container(
+                          margin: const EdgeInsets.only(top: 8, bottom: 8, left: 8, right: 8),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white,
+                                    borderRadius: BorderRadius.circular(24),
+                                    boxShadow: [
+                                      BoxShadow(color: Colors.black.withOpacity(0.05), blurRadius: 4),
+                                    ],
+                                  ),
+                                  child: const Row(
+                                    children: [
+                                      Icon(Icons.sentiment_satisfied_alt_rounded, size: 16, color: Color(0xFF8696A0)),
+                                      SizedBox(width: 6),
+                                      Text('Ketik pesan...', style: TextStyle(fontSize: 11.5, color: Color(0xFF8696A0))),
+                                      Spacer(),
+                                      Icon(Icons.attach_file_rounded, size: 16, color: Color(0xFF8696A0)),
+                                      SizedBox(width: 8),
+                                      Icon(Icons.camera_alt_rounded, size: 16, color: Color(0xFF8696A0)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Container(
+                                width: 34,
+                                height: 34,
+                                decoration: const BoxDecoration(
+                                  color: Color(0xFF00A884),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(Icons.mic_rounded, size: 18, color: Colors.white),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          // Footnote Helper
+          Container(
+            padding: const EdgeInsets.all(12),
+            color: Colors.white,
+            child: Row(
+              children: [
+                const Icon(Icons.info_outline_rounded, size: 14, color: Color(0xFF64748B)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Kanvas ini mensimulasikan format pesan, tag pengganti, dan interaksi menu WhatsApp secara langsung.',
+                    style: TextStyle(fontSize: 11, color: Colors.blueGrey[700]),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
+  }
+
+  Widget _previewModeChip(String mode, String label, IconData icon) {
+    final bool isSelected = _previewMode == mode;
+    return InkWell(
+      onTap: () {
+        setState(() {
+          _previewMode = mode;
+          _simulatedPollSelectedIndex = null;
+        });
+      },
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: isSelected ? const Color(0xFF075E54) : const Color(0xFFF1F5F9),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: isSelected ? const Color(0xFF075E54) : const Color(0xFFCBD5E1)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 13, color: isSelected ? Colors.white : const Color(0xFF475569)),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.bold,
+                color: isSelected ? Colors.white : const Color(0xFF475569),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _getActiveTemplateText() {
+    switch (_previewMode) {
+      case 'cucian_masuk':
+        return _cucianMasukController.text.isNotEmpty
+            ? _cucianMasukController.text
+            : 'Halo Kak {name}, cucian anda dengan nomor {nota} telah kami terima di {toko}. Estimasi proses: {estimasi}. Terima kasih!';
+      case 'cucian_mulai':
+        return _cucianMulaiController.text.isNotEmpty
+            ? _cucianMulaiController.text
+            : 'Halo Kak {name}, cucian anda dengan nomor {nota} di {mesin} saat ini sudah mulai berjalan dan sedang diproses. Estimasi selesai {estimasi}.';
+      case 'cucian_selesai':
+        return _cucianSelesaiController.text.isNotEmpty
+            ? _cucianSelesaiController.text
+            : 'Halo Kak {name}, cucian anda dengan nomor {nota} di {mesin} telah SELESAI dan wangi! Silakan diambil di {toko}. Total pembayaran: {total}.';
+      default:
+        return '';
+    }
+  }
+
+  String _replaceTags(String template) {
+    return template
+        .replaceAll('{name}', 'Budi Santoso')
+        .replaceAll('{nama}', 'Budi Santoso')
+        .replaceAll('{no_hp}', '0812-3456-7890')
+        .replaceAll('{phone}', '0812-3456-7890')
+        .replaceAll('{nota}', '#NOTA-8821')
+        .replaceAll('{order_id}', '#NOTA-8821')
+        .replaceAll('{mesin}', 'Washer #02 (Cepat)')
+        .replaceAll('{estimasi}', '45 Menit')
+        .replaceAll('{layanan}', 'Cuci Kiloan Reguler (4 Kg)')
+        .replaceAll('{total}', 'Rp 28.000')
+        .replaceAll('{status}', 'Selesai & Bersih')
+        .replaceAll('{toko}', _bizName.isNotEmpty ? _bizName : 'Smart Laundry');
+  }
+
+  Widget _buildTemplateMessageBubble(String templateText) {
+    final String content = _replaceTags(templateText);
+    return Align(
+      alignment: Alignment.centerRight,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 260),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: const BoxDecoration(
+          color: Color(0xFFD9FDD3),
+          borderRadius: BorderRadius.only(
+            topLeft: Radius.circular(12),
+            topRight: Radius.circular(3),
+            bottomLeft: Radius.circular(12),
+            bottomRight: Radius.circular(12),
+          ),
+          boxShadow: [
+            BoxShadow(color: Color(0x1A000000), blurRadius: 2, offset: Offset(0, 1)),
+          ],
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              content,
+              style: const TextStyle(
+                fontSize: 11.5,
+                color: Color(0xFF111B21),
+                height: 1.35,
+              ),
+            ),
+            const SizedBox(height: 4),
+            const Row(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                Spacer(),
+                Text(
+                  '14:25',
+                  style: TextStyle(fontSize: 9, color: Color(0xFF667781)),
+                ),
+                SizedBox(width: 3),
+                Icon(Icons.done_all_rounded, size: 13, color: Color(0xFF53BDEB)),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildChatbotPollCanvas() {
+    final welcomeText = _chatbotWelcomeController.text.isNotEmpty
+        ? _replaceTags(_chatbotWelcomeController.text)
+        : 'Halo Kak Budi Santoso! Selamat datang di ${_bizName.isNotEmpty ? _bizName : 'Smart Laundry'}. Ada yang bisa kami bantu?';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Welcome Text Bubble
+        _buildTemplateMessageBubble(welcomeText),
+        const SizedBox(height: 8),
+
+        // WhatsApp Interactive Poll Card
+        Align(
+          alignment: Alignment.centerRight,
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 270),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+              boxShadow: const [
+                BoxShadow(color: Color(0x15000000), blurRadius: 4, offset: Offset(0, 1)),
+              ],
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(5),
+                      decoration: const BoxDecoration(
+                        color: Color(0xFF00A884),
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(Icons.poll_rounded, size: 14, color: Colors.white),
+                    ),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        'Pilihan Menu Layanan',
+                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: Color(0xFF111B21)),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Pilih salah satu opsi di bawah (Simulasi interaktif):',
+                  style: TextStyle(fontSize: 10, color: Color(0xFF667781)),
+                ),
+                const SizedBox(height: 10),
+                const Divider(height: 1, color: Color(0xFFE2E8F0)),
+                const SizedBox(height: 8),
+
+                // Poll Options List
+                if (_chatbotMenu.isEmpty)
+                  _buildSamplePollOptions()
+                else
+                  ...List.generate(_chatbotMenu.length, (index) {
+                    final item = _chatbotMenu[index] as Map<String, dynamic>;
+                    final label = item['label'] ?? 'Menu Item';
+                    final bool isSelected = _simulatedPollSelectedIndex == index;
+                    return InkWell(
+                      onTap: () {
+                        setState(() {
+                          _simulatedPollSelectedIndex = index;
+                        });
+                      },
+                      child: Container(
+                        margin: const EdgeInsets.only(bottom: 6),
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+                        decoration: BoxDecoration(
+                          color: isSelected ? const Color(0xFFE8F5E9) : const Color(0xFFF8FAFC),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: isSelected ? const Color(0xFF25D366) : const Color(0xFFE2E8F0),
+                            width: isSelected ? 1.5 : 1,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              isSelected ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded,
+                              size: 16,
+                              color: isSelected ? const Color(0xFF25D366) : const Color(0xFF94A3B8),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                label,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                                  color: isSelected ? const Color(0xFF0F172A) : const Color(0xFF334155),
+                                ),
+                              ),
+                            ),
+                            if (isSelected)
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF25D366),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: const Text(
+                                  '1 vote',
+                                  style: TextStyle(fontSize: 8.5, color: Colors.white, fontWeight: FontWeight.bold),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }),
+
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    Text(
+                      _simulatedPollSelectedIndex != null ? '1 respon • 14:26' : '0 respon • 14:25',
+                      style: const TextStyle(fontSize: 9, color: Color(0xFF667781)),
+                    ),
+                    const SizedBox(width: 3),
+                    const Icon(Icons.done_all_rounded, size: 12, color: Color(0xFF53BDEB)),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+
+        // Simulated Customer Response & Bot Auto-Reply
+        if (_simulatedPollSelectedIndex != null) ...[
+          const SizedBox(height: 8),
+          // Incoming bubble from customer
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 240),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.only(
+                  topLeft: Radius.circular(3),
+                  topRight: Radius.circular(12),
+                  bottomLeft: Radius.circular(12),
+                  bottomRight: Radius.circular(12),
+                ),
+                boxShadow: [
+                  BoxShadow(color: Color(0x15000000), blurRadius: 2, offset: Offset(0, 1)),
+                ],
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Anda memilih: ${_getSelectedOptionLabel()}',
+                    style: const TextStyle(fontSize: 11, fontStyle: FontStyle.italic, color: Color(0xFF1E293B)),
+                  ),
+                  const SizedBox(height: 2),
+                  const Align(
+                    alignment: Alignment.bottomRight,
+                    child: Text('14:26', style: TextStyle(fontSize: 8.5, color: Color(0xFF667781))),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+
+          // Bot Outgoing Answer Bubble
+          Align(
+            alignment: Alignment.centerRight,
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 250),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: const BoxDecoration(
+                color: Color(0xFFD9FDD3),
+                borderRadius: BorderRadius.only(
+                  topLeft: Radius.circular(12),
+                  topRight: Radius.circular(3),
+                  bottomLeft: Radius.circular(12),
+                  bottomRight: Radius.circular(12),
+                ),
+                boxShadow: [
+                  BoxShadow(color: Color(0x1A000000), blurRadius: 2, offset: Offset(0, 1)),
+                ],
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _getBotSimulatedReply(),
+                    style: const TextStyle(fontSize: 11, color: Color(0xFF111B21), height: 1.35),
+                  ),
+                  const SizedBox(height: 3),
+                  const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      Spacer(),
+                      Text('14:26', style: TextStyle(fontSize: 8.5, color: Color(0xFF667781))),
+                      SizedBox(width: 3),
+                      Icon(Icons.done_all_rounded, size: 12, color: Color(0xFF53BDEB)),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildSamplePollOptions() {
+    final sampleOptions = [
+      'Cek Status Cucian',
+      'Daftar Harga Layanan',
+      'Hubungi Kasir / Staff',
+    ];
+    return Column(
+      children: List.generate(sampleOptions.length, (index) {
+        final label = sampleOptions[index];
+        final bool isSelected = _simulatedPollSelectedIndex == index;
+        return InkWell(
+          onTap: () {
+            setState(() {
+              _simulatedPollSelectedIndex = index;
+            });
+          },
+          child: Container(
+            margin: const EdgeInsets.only(bottom: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+            decoration: BoxDecoration(
+              color: isSelected ? const Color(0xFFE8F5E9) : const Color(0xFFF8FAFC),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: isSelected ? const Color(0xFF25D366) : const Color(0xFFE2E8F0),
+                width: isSelected ? 1.5 : 1,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  isSelected ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded,
+                  size: 16,
+                  color: isSelected ? const Color(0xFF25D366) : const Color(0xFF94A3B8),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                      color: isSelected ? const Color(0xFF0F172A) : const Color(0xFF334155),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      }),
+    );
+  }
+
+  String _getSelectedOptionLabel() {
+    if (_chatbotMenu.isEmpty) {
+      const sample = ['Cek Status Cucian', 'Daftar Harga Layanan', 'Hubungi Kasir / Staff'];
+      if (_simulatedPollSelectedIndex != null && _simulatedPollSelectedIndex! < sample.length) {
+        return sample[_simulatedPollSelectedIndex!];
+      }
+      return 'Menu Opsi';
+    }
+    if (_simulatedPollSelectedIndex != null && _simulatedPollSelectedIndex! < _chatbotMenu.length) {
+      final item = _chatbotMenu[_simulatedPollSelectedIndex!] as Map<String, dynamic>;
+      return item['label'] ?? 'Menu Opsi';
+    }
+    return 'Menu Opsi';
+  }
+
+  String _getBotSimulatedReply() {
+    if (_chatbotMenu.isEmpty) {
+      if (_simulatedPollSelectedIndex == 0) {
+        return '[Bot Otomatis] Cucian Anda atas nama Budi Santoso (#NOTA-8821) saat ini status: Sedang Dicuci di Washer 02.';
+      } else if (_simulatedPollSelectedIndex == 1) {
+        return '📋 Daftar Harga ${_bizName.isNotEmpty ? _bizName : 'Smart Laundry'}:\n• Cuci Kiloan: Rp 7.000/Kg\n• Cuci Kering Setrika: Rp 10.000/Kg\n• Bedcover: Rp 25.000/Pcs';
+      } else {
+        return 'Mohon tunggu sebentar ya Kak Budi, staf kasir kami akan segera merespon pesan Kakak secara manual. Terima kasih!';
+      }
+    }
+
+    if (_simulatedPollSelectedIndex != null && _simulatedPollSelectedIndex! < _chatbotMenu.length) {
+      final item = _chatbotMenu[_simulatedPollSelectedIndex!] as Map<String, dynamic>;
+      final type = item['type'] ?? 'text';
+      if (type == 'api') {
+        return '[Bot Otomatis] Cucian Anda atas nama Budi Santoso (#NOTA-8821) saat ini: Sedang Dicuci di Washer 02.';
+      } else if (type == 'staff') {
+        return item['response']?.toString().isNotEmpty == true
+            ? item['response']
+            : 'Mohon tunggu sebentar, staf kasir kami akan segera merespon pesan Anda secara langsung.';
+      } else if (type == 'poll') {
+        return 'Silakan pilih sub-menu lanjutan: ${item['poll_title'] ?? 'Pilih opsi'}';
+      } else {
+        return item['response']?.toString().isNotEmpty == true
+            ? item['response']
+            : 'Terima kasih atas pertanyaan Anda. Kami siap melayani kebutuhan laundry Anda.';
+      }
+    }
+    return 'Terima kasih.';
   }
 
   Widget _templateField({
