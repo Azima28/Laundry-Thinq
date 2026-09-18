@@ -338,45 +338,187 @@ function findBrowserExecutable() {
 
 const browserExecutable = findBrowserExecutable();
 
-const client = new Client({
-    authStrategy: new LocalAuth({
-        dataPath: AUTH_DATA_PATH
-    }),
-    qrMaxRetries: 0,
-    authTimeoutMs: 60000,
-    webVersionCache: {
-        type: 'remote',
-        remotePath: 'https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/2.2412.54.html',
-    },
-    puppeteer: {
-        headless: false,
-        executablePath: browserExecutable,
-        defaultViewport: null,
-        args: [
-            '--no-sandbox',
-            '--disable-setuid-sandbox',
-            '--disable-dev-shm-usage',
-            '--no-first-run',
-            '--window-size=1200,800',
-            '--app=https://web.whatsapp.com'
-        ]
+let client = null;
+
+function runPowerShellScript(script) {
+    return new Promise((resolve) => {
+        try {
+            const b64 = Buffer.from(script, 'utf16le').toString('base64');
+            const { exec } = require('child_process');
+            exec(`powershell -NoProfile -NonInteractive -EncodedCommand ${b64}`, (err) => {
+                resolve();
+            });
+        } catch (_) {
+            resolve();
+        }
+    });
+}
+
+function hideWhatsAppWindow() {
+    let pid = 0;
+    if (client && client.pupBrowser && client.pupBrowser.process()) {
+        try { pid = client.pupBrowser.process().pid || 0; } catch (_) {}
     }
-});
+    const ns = 'HideApp_' + Date.now();
+    const script = `
+        Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);' -Name 'WinApi' -Namespace '${ns}' -PassThru | Out-Null
+        $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { ($_.Id -eq ${pid} -or $_.MainWindowTitle -like "*WhatsApp*") -and $_.MainWindowHandle -ne 0 }
+        foreach ($p in $procs) {
+            [${ns}.WinApi]::ShowWindow($p.MainWindowHandle, 0)
+        }
+    `;
+    runPowerShellScript(script);
+    console.log('[WA GUI] WhatsApp window hidden to background (service remains active and running).');
+}
+
+function showWhatsAppWindow() {
+    let pid = 0;
+    if (client && client.pupBrowser && client.pupBrowser.process()) {
+        try { pid = client.pupBrowser.process().pid || 0; } catch (_) {}
+    }
+    const ns = 'ShowApp_' + Date.now();
+    const script = `
+        Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);' -Name 'WinApi' -Namespace '${ns}' -PassThru | Out-Null
+        $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { ($_.Id -eq ${pid} -or $_.MainWindowTitle -like "*WhatsApp*") -and $_.MainWindowHandle -ne 0 }
+        foreach ($p in $procs) {
+            [${ns}.WinApi]::ShowWindow($p.MainWindowHandle, 9)
+            [${ns}.WinApi]::ShowWindow($p.MainWindowHandle, 5)
+            [${ns}.WinApi]::SetForegroundWindow($p.MainWindowHandle)
+        }
+    `;
+    runPowerShellScript(script);
+    if (client && client.pupPage) {
+        client.pupPage.bringToFront().catch(() => {});
+    }
+    console.log('[WA GUI] WhatsApp window restored and brought to front.');
+}
+
+function createNewClient() {
+    console.log('[WA] Creating fresh WhatsApp Client instance...');
+    const newClient = new Client({
+        authStrategy: new LocalAuth({
+            dataPath: AUTH_DATA_PATH
+        }),
+        qrMaxRetries: 0,
+        authTimeoutMs: 60000,
+        webVersionCache: {
+            type: 'remote',
+            remotePath: 'https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/2.2412.54.html',
+        },
+        puppeteer: {
+            headless: false,
+            executablePath: browserExecutable,
+            defaultViewport: null,
+            args: [
+                '--no-sandbox',
+                '--disable-setuid-sandbox',
+                '--disable-dev-shm-usage',
+                '--no-first-run',
+                '--window-size=1200,800',
+                '--app=https://web.whatsapp.com'
+            ]
+        }
+    });
+
+    bindClientEvents(newClient);
+    return newClient;
+}
+
+function bindClientEvents(c) {
+    c.on('qr', onQrReceived);
+    c.on('ready', onClientReady);
+    c.on('vote_update', handleVoteUpdate);
+    c.on('message', handleIncomingMessage);
+    c.on('message_create', handleMessageCreate);
+    c.on('authenticated', onAuthenticated);
+    c.on('auth_failure', onAuthFailure);
+    c.on('disconnected', onDisconnected);
+}
 
 async function initializeClient() {
-    if (isInitializing || isReady || isDestroying || currentQR !== null) {
-        console.log(`[WA] Skip initialization (isInitializing=${isInitializing}, isReady=${isReady}, isDestroying=${isDestroying}, hasQR=${currentQR !== null})`);
+    if (isInitializing || isDestroying) {
+        console.log(`[WA] Skip initialization (isInitializing=${isInitializing}, isDestroying=${isDestroying})`);
         return;
     }
+
+    if (isReady && client && client.pupBrowser && client.pupBrowser.isConnected()) {
+        console.log('[WA] WhatsApp client is already active and connected. Showing window...');
+        showWhatsAppWindow();
+        return;
+    }
+
     isInitializing = true;
     currentQR = null;
     console.log('[WA] Initializing WhatsApp client...');
+
+    // Destroy dead client if exists
+    if (client) {
+        try {
+            await client.destroy();
+        } catch (_) {}
+        client = null;
+    }
+
+    client = createNewClient();
+
     try {
         await client.initialize();
+
+        // Hook Chromium process disconnect / exit
+        if (client.pupBrowser) {
+            client.pupBrowser.on('disconnected', () => {
+                console.log('[WA] Chromium browser process disconnected / closed.');
+                isReady = false;
+                isInitializing = false;
+                clientInfo = null;
+                currentQR = null;
+                markAuthenticated(false);
+                // Auto-reconnect in background after 3 seconds
+                setTimeout(() => {
+                    if (!isReady && !isInitializing && hasSavedSession()) {
+                        console.log('[WA] Auto-reconnecting WhatsApp client in background after browser disconnect...');
+                        initializeClient();
+                    }
+                }, 3000);
+            });
+        }
+
         if (client.pupPage) {
+            // Expose onNodeWindowCloseRequested so beforeunload can trigger hide
+            try {
+                await client.pupPage.exposeFunction('onNodeWindowCloseRequested', () => {
+                    console.log('[WA GUI] Window close button (X) clicked. Hiding window to background...');
+                    hideWhatsAppWindow();
+                });
+            } catch (_) {}
+
+            // Dialog handler: when user clicks X, beforeunload shows dialog. We dismiss it and hide the window!
+            client.pupPage.on('dialog', async (dialog) => {
+                if (dialog.type() === 'beforeunload') {
+                    try {
+                        await dialog.dismiss();
+                    } catch (_) {}
+                    hideWhatsAppWindow();
+                }
+            });
+
+            // Evaluate beforeunload interceptor in the page
+            await client.pupPage.evaluateOnNewDocument(() => {
+                window.addEventListener('beforeunload', (e) => {
+                    try {
+                        if (window.onNodeWindowCloseRequested) {
+                            window.onNodeWindowCloseRequested();
+                        }
+                    } catch (_) {}
+                    e.preventDefault();
+                    e.returnValue = '';
+                    return '';
+                });
+            });
+
+            // Console logging
             client.pupPage.on('console', msg => {
                 const text = msg.text();
-                // Filter out verbose internal Meta/Facebook telemetry and non-fatal logs
                 if (text.includes('Haste-supplied') || text.includes('fburl.com') || text.includes('QPL event')) {
                     return;
                 }
@@ -388,22 +530,21 @@ async function initializeClient() {
     } catch (err) {
         console.error('[WA] Initialization error:', err.message);
         isInitializing = false;
+        isReady = false;
     }
 }
 
-// QR Code event - store for API and keep waiting for scan from either Settings screen or Web window
-client.on('qr', (qr) => {
+function onQrReceived(qr) {
     currentQR = qr;
     isInitializing = false;
     console.log('[WA] New QR code generated. Siap dipindai dari layar Pengaturan maupun jendela Web.');
-});
+}
 
-// Ready event
-client.on('ready', async () => {
+async function onClientReady() {
     isReady = true;
     isInitializing = false;
     currentQR = null;
-    clientInfo = client.info;
+    clientInfo = client ? client.info : null;
     serviceStartTime = Math.floor(Date.now() / 1000);
     markAuthenticated(true);
     const phoneNumber = clientInfo?.wid?.user || 'unknown';
@@ -412,35 +553,10 @@ client.on('ready', async () => {
     console.log(`  📱 Nomor: ${phoneNumber}`);
     console.log('========================================\n');
 
-    // --- IDB KEY PATCH ---
-    // For @lid contacts, WA Web tries IDBObjectStore.get(undefined) when looking up
-    // poll messages, which throws a DataError and prevents vote storage entirely.
-    // This patch converts undefined/null keys to a never-match sentinel so WA Web
-    // receives "not found" (undefined result) instead of an exception, allowing
-    // the vote processing pipeline to continue and store votes in IDB.
-    try {
-        await client.pupPage.evaluate(() => {
-            if (window._idbUndefinedKeyPatchApplied) return;
-            window._idbUndefinedKeyPatchApplied = true;
-
-            const origGet = IDBObjectStore.prototype.get;
-            IDBObjectStore.prototype.get = function patchedGet(key) {
-                if (key === undefined || key === null || key === '') {
-                    // Use a sentinel key guaranteed to not exist — avoids the DataError
-                    return origGet.call(this, '\u0000__NEVER_MATCH_SENTINEL__\u0000');
-                }
-                return origGet.call(this, key);
-            };
-
-            // Also patch bulkGet at the transaction level used by Dexie
-            const origGetAll = IDBObjectStore.prototype.getAll;
-            console.log('[IDBPatch] IDBObjectStore.get patched — undefined key → sentinel (never-match)');
-        });
-        console.log('[IDBPatch] Browser IDB patch applied successfully');
-    } catch (patchErr) {
-        console.error('[IDBPatch] Failed to apply IDB patch:', patchErr.message);
+    if (client && client.pupPage) {
+        await applyIdbPatch(client.pupPage);
     }
-});
+}
 
 // Helper to send the welcome poll dynamically
 async function sendWelcomePoll(chatId, sender, config) {
@@ -924,7 +1040,7 @@ async function checkActivePollVotes() {
 setInterval(checkActivePollVotes, 1500);
 
 // Poll Vote Update event
-client.on('vote_update', async (vote) => {
+async function handleVoteUpdate(vote) {
     // 1. Maintain test vote state
     const identities = await resolveIdentities(vote.voter);
     let sender = identities.phone || identities.lid || vote.voter.replace('@c.us', '').replace('@lid', '');
@@ -984,10 +1100,10 @@ client.on('vote_update', async (vote) => {
             processedPollIds.delete(shortPollId);
         }
     }
-});
+}
 
 // Incoming message listener (Trigger Welcome Poll or status commands)
-client.on('message', async (msg) => {
+async function handleIncomingMessage(msg) {
     // 1. Ignore old/historical messages synced during startup / reconnect / relog
     if (msg.timestamp && msg.timestamp < (serviceStartTime - 10)) {
         return;
@@ -1160,10 +1276,10 @@ client.on('message', async (msg) => {
     welcomePollCooldown.set(sender, Date.now());
 
     await sendWelcomePoll(chatId, sender, config);
-});
+}
 
 // Detect staff manual chat to pause chatbot (message_create)
-client.on('message_create', (msg) => {
+function handleMessageCreate(msg) {
     if (!msg || !msg.to) return;
     if (msg.fromMe && !msg.to.endsWith('@g.us')) {
         const to = msg.to.replace('@c.us', '').replace('@lid', '');
@@ -1190,40 +1306,37 @@ client.on('message_create', (msg) => {
             console.log(`[Chatbot] Staff manual message detected. Chatbot auto-reply paused for ${to} for 30 minutes.`);
         }, 1500);
     }
-});
+}
 
-// Authentication success
-client.on('authenticated', () => {
+function onAuthenticated() {
     console.log('[WA] Authenticated successfully (session saved)');
     markAuthenticated(true);
-});
+}
 
-// Authentication failure
-client.on('auth_failure', (msg) => {
+function onAuthFailure(msg) {
     console.error('[WA] Authentication failed:', msg);
     isReady = false;
     isInitializing = false;
     markAuthenticated(false);
-});
+}
 
-// Disconnected
-client.on('disconnected', (reason) => {
+function onDisconnected(reason) {
     console.log('[WA] Disconnected:', reason);
     isReady = false;
     isInitializing = false;
     clientInfo = null;
     currentQR = null;
     markAuthenticated(false);
-    
-    // Auto-reconnect after 5 seconds if settings menu is open or was previously ready
+
+    // Auto-reconnect after 3 seconds if settings menu is open or was previously ready
     setTimeout(() => {
         const now = Date.now();
         if (now - lastRequestTime < 30000 || hasSavedSession()) {
             console.log('[WA] Attempting to reconnect...');
             initializeClient();
         }
-    }, 5000);
-});
+    }, 3000);
+}
 
 // --- API Endpoints ---
 
@@ -1235,25 +1348,20 @@ app.get('/open-gui', (req, res) => {
     lastRequestTime = Date.now();
     res.json({ success: true, message: 'Membuka jendela WhatsApp Web...' });
 
-    // Execute bringToFront and AppActivate asynchronously in background
+    // Execute bringToFront or initializeClient asynchronously in background
     (async () => {
         try {
-            if (!isReady && !isInitializing) {
-                initializeClient();
+            if (!client || !client.pupBrowser || !client.pupBrowser.isConnected()) {
+                console.log('[WA GUI] Browser not running or disconnected. Initializing fresh WhatsApp client...');
+                await initializeClient();
                 return;
             }
 
-            if (client && client.pupPage) {
-                await client.pupPage.bringToFront();
-                if (process.platform === 'win32') {
-                    const { exec } = require('child_process');
-                    exec('powershell -NoProfile -Command "(New-Object -ComObject WScript.Shell).AppActivate(\'WhatsApp\')"');
-                }
-            } else if (!isReady && !isInitializing) {
-                initializeClient();
-            }
+            // Window is already active (either visible or hidden in background), unhide and bring to front
+            showWhatsAppWindow();
         } catch (e) {
-            console.error('[WA] Error bringing window to front:', e.message);
+            console.error('[WA GUI] Error opening GUI:', e.message);
+            initializeClient();
         }
     })();
 });
@@ -1354,10 +1462,23 @@ app.post('/send', async (req, res) => {
         });
     }
 
+    // If client is currently initializing, wait up to 8 seconds for it to become ready
+    if (!isReady && isInitializing) {
+        console.log('[WA] Client is currently initializing, waiting for ready state before sending...');
+        for (let i = 0; i < 16; i++) {
+            await new Promise(r => setTimeout(r, 500));
+            if (isReady) break;
+        }
+    }
+
     if (!isReady) {
+        if (!isInitializing && hasSavedSession()) {
+            console.log('[WA] Send requested but client not ready. Auto-initializing in background...');
+            initializeClient();
+        }
         return res.status(503).json({
             success: false,
-            error: 'WhatsApp not connected. Please scan QR code first.'
+            error: 'WhatsApp belum siap atau sedang menghubungkan ulang. Pesan akan dicoba ulang otomatis.'
         });
     }
 
