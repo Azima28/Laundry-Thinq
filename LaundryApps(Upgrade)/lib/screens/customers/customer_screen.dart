@@ -133,141 +133,268 @@ class _CustomerScreenState extends State<CustomerScreen> {
     final phoneController = TextEditingController(text: initialPhone);
     final addressController = TextEditingController(text: customer?.address);
 
-    final result = await showDialog<bool>(
+    List<Customer> liveSuggestions = [];
+    bool isExactDuplicate = false;
+    String duplicateNameFound = '';
+
+    final result = await showDialog<dynamic>(
       context: context,
-      builder: (ctx) {
-        return AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: Text(
-            customer == null ? 'Tambah Pelanggan Baru' : 'Edit Profil Pelanggan',
-            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
-          ),
-          content: SingleChildScrollView(
-            child: SizedBox(
-              width: 420,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('Nama Lengkap', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: Color(0xFF334155))),
-                  const SizedBox(height: 6),
-                  TextField(
-                    controller: nameController,
-                    decoration: InputDecoration(
-                      hintText: 'Misal: Anton Rahardjo',
-                      filled: true,
-                      fillColor: const Color(0xFFF8FAFC),
-                      prefixIcon: const Icon(Icons.person_outline_rounded, size: 20),
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFCBD5E1))),
-                      enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFE2E8F0))),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  const Text('Nomor WhatsApp', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: Color(0xFF334155))),
-                  const SizedBox(height: 6),
-                  TextField(
-                    controller: phoneController,
-                    keyboardType: TextInputType.phone,
-                    decoration: InputDecoration(
-                      prefixText: '+62 ',
-                      hintText: '81234567890',
-                      filled: true,
-                      fillColor: const Color(0xFFF8FAFC),
-                      prefixIcon: const Icon(Icons.phone_rounded, size: 20),
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFCBD5E1))),
-                      enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFE2E8F0))),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  const Text('Alamat Lengkap (Opsional)', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: Color(0xFF334155))),
-                  const SizedBox(height: 6),
-                  TextField(
-                    controller: addressController,
-                    maxLines: 2,
-                    decoration: InputDecoration(
-                      hintText: 'Misal: Jl. Mawar No. 12, RT 02/05',
-                      filled: true,
-                      fillColor: const Color(0xFFF8FAFC),
-                      prefixIcon: const Icon(Icons.location_on_outlined, size: 20),
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFCBD5E1))),
-                      enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFE2E8F0))),
-                    ),
-                  ),
-                ],
+      builder: (dialogCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            return AlertDialog(
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              title: Text(
+                customer == null ? 'Tambah Pelanggan Baru' : 'Edit Profil Pelanggan',
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
               ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Batal', style: TextStyle(color: Color(0xFF64748B))),
-            ),
-            ElevatedButton(
-              onPressed: () async {
-                final trimmedName = nameController.text.trim();
-                if (trimmedName.isEmpty) {
-                  ScaffoldMessenger.of(ctx).showSnackBar(
-                    const SnackBar(content: Text('Nama pelanggan wajib diisi'), backgroundColor: Colors.red),
-                  );
-                  return;
-                }
-
-                // Cek apakah nama sudah digunakan (case-insensitive)
-                final isDuplicate = await _db.checkIfCustomerNameExists(
-                  trimmedName,
-                  excludeId: customer?.id,
-                );
-
-                if (isDuplicate) {
-                  if (ctx.mounted) {
-                    showDialog(
-                      context: ctx,
-                      builder: (errCtx) => AlertDialog(
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                        title: const Row(
-                          children: [
-                            Icon(Icons.error_outline_rounded, color: Colors.red, size: 24),
-                            SizedBox(width: 8),
-                            Text('Nama Sudah Digunakan', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-                          ],
+              content: SingleChildScrollView(
+                child: SizedBox(
+                  width: 440,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Nama Lengkap *', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: Color(0xFF334155))),
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: nameController,
+                        autofocus: true,
+                        decoration: InputDecoration(
+                          hintText: 'Misal: Anton Rahardjo',
+                          filled: true,
+                          fillColor: const Color(0xFFF8FAFC),
+                          prefixIcon: const Icon(Icons.person_outline_rounded, size: 20),
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFCBD5E1))),
+                          enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFE2E8F0))),
+                          errorText: isExactDuplicate ? 'Nama "$duplicateNameFound" sudah terdaftar!' : null,
                         ),
-                        content: Text(
-                          customer == null
-                              ? 'Nama pelanggan "$trimmedName" sudah terdaftar di sistem (tidak membedakan huruf besar/kecil).\n\nSilakan gunakan nama lain atau beri nama pembeda (contoh: "$trimmedName 2" atau "$trimmedName (Jl. Mawar)").'
-                              : 'Nama pelanggan "$trimmedName" sudah digunakan oleh data pelanggan lain di sistem.\n\nSilakan ubah nama atau tambahkan pembeda (contoh: "$trimmedName 2" atau lokasi) agar riwayat cucian dan loyalti tidak tertukar.',
-                          style: const TextStyle(fontSize: 14, height: 1.4),
-                        ),
-                        actions: [
-                          ElevatedButton(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: StyleConstants.primaryColor,
-                              foregroundColor: Colors.white,
-                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                            ),
-                            onPressed: () => Navigator.pop(errCtx),
-                            child: const Text('Mengerti & Ubah Nama'),
-                          ),
-                        ],
+                        onChanged: (query) {
+                          final q = query.trim().toLowerCase();
+                          setDialogState(() {
+                            if (q.isEmpty) {
+                              liveSuggestions = [];
+                              isExactDuplicate = false;
+                              duplicateNameFound = '';
+                            } else {
+                              liveSuggestions = _customers.where((c) {
+                                if (customer != null && c.id == customer.id) return false;
+                                return c.name.toLowerCase().contains(q) || c.phone.contains(q);
+                              }).take(4).toList();
+
+                              final exact = _customers.firstWhere(
+                                (c) => (customer == null || c.id != customer.id) && c.name.trim().toLowerCase() == q,
+                                orElse: () => Customer(name: '', phone: '', address: '', createdAt: DateTime.now()),
+                              );
+                              isExactDuplicate = exact.name.isNotEmpty;
+                              duplicateNameFound = exact.name;
+                            }
+                          });
+                        },
                       ),
-                    );
-                  }
-                  return;
-                }
-
-                Navigator.pop(ctx, true);
-              },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: primaryColor,
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      // Dropdown / Preview Nama Pelanggan yang Mirip
+                      if (liveSuggestions.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF8FAFC),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: const Color(0xFFCBD5E1)),
+                          ),
+                          padding: const EdgeInsets.all(10),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Row(
+                                children: [
+                                  Icon(Icons.search_rounded, size: 14, color: Color(0xFF64748B)),
+                                  SizedBox(width: 5),
+                                  Text(
+                                    'Pelanggan terdaftar yang mirip (klik untuk memilih):',
+                                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF475569)),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              ...liveSuggestions.map((existingCust) {
+                                final isExact = existingCust.name.trim().toLowerCase() == nameController.text.trim().toLowerCase();
+                                return InkWell(
+                                  onTap: () {
+                                    Navigator.pop(dialogCtx, existingCust);
+                                  },
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Container(
+                                    margin: const EdgeInsets.only(bottom: 4),
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                    decoration: BoxDecoration(
+                                      color: isExact ? const Color(0xFFEFF6FF) : Colors.white,
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(
+                                        color: isExact ? const Color(0xFF3B82F6) : const Color(0xFFE2E8F0),
+                                      ),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        CircleAvatar(
+                                          radius: 12,
+                                          backgroundColor: isExact ? const Color(0xFF3B82F6) : const Color(0xFFE2E8F0),
+                                          child: Icon(
+                                            Icons.person,
+                                            size: 14,
+                                            color: isExact ? Colors.white : const Color(0xFF64748B),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                existingCust.name,
+                                                style: TextStyle(
+                                                  fontSize: 12.5,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: isExact ? const Color(0xFF1D4ED8) : const Color(0xFF0F172A),
+                                                ),
+                                              ),
+                                              Text(
+                                                existingCust.phone.isNotEmpty ? existingCust.phone : 'Tanpa No. WhatsApp',
+                                                style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFF10B981),
+                                            borderRadius: BorderRadius.circular(6),
+                                          ),
+                                          child: const Text(
+                                            'Pilih',
+                                            style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.white),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              }),
+                            ],
+                          ),
+                        ),
+                      ],
+                      // Inline Duplicate Warning (Jelas terlihat & TIDAK KETUTUPAN popup!)
+                      if (isExactDuplicate) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFEF2F2),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: const Color(0xFFFECACA)),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Icon(Icons.warning_amber_rounded, color: Color(0xFFDC2626), size: 18),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'Nama "$duplicateNameFound" sudah digunakan! Klik tombol "Pilih" di atas jika orang yang sama, atau beri nama pembeda (contoh: "$duplicateNameFound 2").',
+                                  style: const TextStyle(fontSize: 11.5, color: Color(0xFF991B1B), height: 1.35),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 16),
+                      const Text('Nomor WhatsApp', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: Color(0xFF334155))),
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: phoneController,
+                        keyboardType: TextInputType.phone,
+                        decoration: InputDecoration(
+                          prefixText: '+62 ',
+                          hintText: '81234567890',
+                          filled: true,
+                          fillColor: const Color(0xFFF8FAFC),
+                          prefixIcon: const Icon(Icons.phone_rounded, size: 20),
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFCBD5E1))),
+                          enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFE2E8F0))),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      const Text('Alamat Lengkap (Opsional)', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: Color(0xFF334155))),
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: addressController,
+                        maxLines: 2,
+                        decoration: InputDecoration(
+                          hintText: 'Misal: Jl. Mawar No. 12, RT 02/05',
+                          filled: true,
+                          fillColor: const Color(0xFFF8FAFC),
+                          prefixIcon: const Icon(Icons.location_on_outlined, size: 20),
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFCBD5E1))),
+                          enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFE2E8F0))),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
-              child: const Text('Simpan Pelanggan', style: TextStyle(fontWeight: FontWeight.bold)),
-            ),
-          ],
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogCtx, null),
+                  child: const Text('Batal', style: TextStyle(color: Color(0xFF64748B))),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    final trimmedName = nameController.text.trim();
+                    if (trimmedName.isEmpty) {
+                      return;
+                    }
+
+                    // Cek apakah nama sudah digunakan (case-insensitive)
+                    final isDuplicate = await _db.checkIfCustomerNameExists(
+                      trimmedName,
+                      excludeId: customer?.id,
+                    );
+
+                    if (isDuplicate) {
+                      setDialogState(() {
+                        isExactDuplicate = true;
+                        duplicateNameFound = trimmedName;
+                      });
+                      return;
+                    }
+
+                    Navigator.pop(dialogCtx, true);
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: primaryColor,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                  child: const Text('Simpan Pelanggan', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+              ],
+            );
+          },
         );
       },
     );
+
+    // If an existing customer was selected from the preview dropdown:
+    if (result is Customer) {
+      setState(() {
+        _selectedCustomer = result;
+      });
+      _loadCustomerOrders(result);
+      return;
+    }
 
     if (result == true) {
       String finalPhone = phoneController.text.trim();

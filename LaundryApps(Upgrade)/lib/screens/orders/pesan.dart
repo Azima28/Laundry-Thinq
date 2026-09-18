@@ -311,10 +311,43 @@ class _PesanPageState extends State<PesanPage> {
     return null;
   }
 
+  /// Total count of wash units in the cart (regular wash + paket cuci kering)
+  int get _cartWashQuantity {
+    int total = 0;
+    for (var it in _allItems) {
+      final qty = _quantities[it.id ?? 0] ?? 0;
+      if (qty > 0) {
+        final m = (it.machineType ?? '').toLowerCase();
+        final n = it.nama.toLowerCase();
+        final bool isPaket = m == 'paket_cuci_kering';
+        final bool isIron = m == 'gosok' || m == 'iron' || n.contains('gosok') || n.contains('setrika');
+        final bool isWash = (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) && !n.contains('kering saja') && !isIron && !isPaket;
+
+        if (isWash || isPaket) {
+          total += qty;
+        }
+      }
+    }
+    return total;
+  }
+
+  /// Eligibility to claim 1x free wash in this transaction:
+  /// Either existing stamps >= threshold, OR (existing stamps + qualifying paid washes in cart >= threshold)
   bool get _canClaimCuciGratis {
-    if (!_loyaltyEnabled) return false;
-    final activeStamps = (_selectedCustomerLoyalty?['wash_count_active'] as num?)?.toInt() ?? 0;
-    return activeStamps >= _loyaltyThreshold && _loyaltyThreshold > 0;
+    if (!_loyaltyEnabled || _loyaltyThreshold <= 0 || !_cartHasWashItem) return false;
+    final existingStamps = (_selectedCustomerLoyalty?['wash_count_active'] as num?)?.toInt() ?? 0;
+    final cartWashQty = _cartWashQuantity;
+    // If 1 wash is redeemed for free, the remaining (cartWashQty - 1) washes will be paid and generate stamps
+    final potentialStamps = existingStamps + (cartWashQty > 0 ? (cartWashQty - 1) : 0);
+    return potentialStamps >= _loyaltyThreshold;
+  }
+
+  /// Tamper-proof sync: if conditions are no longer met (e.g. cashier reduced cart quantity),
+  /// immediately revoke the free wash claim so it NEVER gets stuck!
+  void _syncLoyaltyClaimState() {
+    if (!_canClaimCuciGratis || !_cartHasWashItem) {
+      _claimFreeWash = false;
+    }
   }
 
   Future<void> _onCustomerSelected(Customer customer) async {
@@ -335,6 +368,7 @@ class _PesanPageState extends State<PesanPage> {
           _selectedCustomerLoyalty = stats;
           _loyaltyThreshold = stats['loyalty_threshold'] ?? 5;
           _loyaltyEnabled = stats['loyalty_enabled'] ?? true;
+          _syncLoyaltyClaimState();
         });
       }
     } catch (_) {}
@@ -377,6 +411,8 @@ class _PesanPageState extends State<PesanPage> {
           _cartItemOrder.remove(id);
         }
       }
+      // Anti-exploit protection: automatically sync/revoke if reduced below threshold
+      _syncLoyaltyClaimState();
     });
   }
 
@@ -821,75 +857,228 @@ class _PesanPageState extends State<PesanPage> {
   Future<Customer?> _quickAddCustomer() async {
     final nameCtrl = TextEditingController();
     final phoneCtrl = TextEditingController();
+    List<Customer> liveSuggestions = [];
+    bool isExactDuplicate = false;
+    String duplicateNameFound = '';
 
-    final result = await showDialog<bool>(
+    final result = await showDialog<dynamic>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        backgroundColor: Colors.white,
-        title: const Text('Tambah Pelanggan Cepat', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
-        content: SizedBox(
-          width: 400,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (ctx, setQuickState) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          backgroundColor: Colors.white,
+          title: const Row(
             children: [
-              TextField(
-                controller: nameCtrl,
-                decoration: StyleConstants.inputDecoration('Nama Pelanggan *', Icons.person_outline_rounded),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: phoneCtrl,
-                keyboardType: TextInputType.phone,
-                decoration: StyleConstants.inputDecoration('Nomor WhatsApp *', Icons.phone_rounded, prefixText: '+62 '),
-              ),
+              Icon(Icons.person_add_rounded, color: StyleConstants.primaryColor, size: 22),
+              SizedBox(width: 8),
+              Text('Tambah Pelanggan Cepat', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
             ],
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Batal', style: TextStyle(color: StyleConstants.textMuted)),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: StyleConstants.primaryColor,
-              foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-              elevation: 0,
-            ),
-            onPressed: () async {
-              final trimmedName = nameCtrl.text.trim();
-              if (trimmedName.isEmpty) {
-                ScaffoldMessenger.of(ctx).showSnackBar(
-                  const SnackBar(content: Text('Nama pelanggan wajib diisi'), backgroundColor: Colors.red),
-                );
-                return;
-              }
-
-              // Cek duplikasi nama pelanggan (case-insensitive)
-              final isDuplicate = await _databaseHelper.checkIfCustomerNameExists(trimmedName);
-              if (isDuplicate) {
-                if (ctx.mounted) {
-                  ScaffoldMessenger.of(ctx).showSnackBar(
-                    SnackBar(
-                      content: Text('Nama "$trimmedName" sudah terdaftar! Pilih dari daftar atau beri pembeda (misal: "$trimmedName 2").'),
-                      backgroundColor: Colors.red.shade700,
-                      behavior: SnackBarBehavior.floating,
-                      duration: const Duration(seconds: 4),
+          content: SizedBox(
+            width: 440,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: nameCtrl,
+                    autofocus: true,
+                    decoration: StyleConstants.inputDecoration('Nama Pelanggan *', Icons.person_outline_rounded).copyWith(
+                      errorText: isExactDuplicate ? 'Nama "$duplicateNameFound" sudah terdaftar!' : null,
                     ),
-                  );
-                }
-                return;
-              }
+                    onChanged: (query) {
+                      final q = query.trim().toLowerCase();
+                      setQuickState(() {
+                        if (q.isEmpty) {
+                          liveSuggestions = [];
+                          isExactDuplicate = false;
+                          duplicateNameFound = '';
+                        } else {
+                          liveSuggestions = _allCustomers.where((c) {
+                            final nameMatch = c.name.toLowerCase().contains(q);
+                            final phoneMatch = c.phone.contains(q);
+                            return nameMatch || phoneMatch;
+                          }).take(4).toList();
 
-              Navigator.pop(ctx, true);
-            },
-            child: const Text('Simpan Data', style: TextStyle(fontWeight: FontWeight.bold)),
+                          final exact = _allCustomers.firstWhere(
+                            (c) => c.name.trim().toLowerCase() == q,
+                            orElse: () => Customer(name: '', phone: '', address: '', createdAt: DateTime.now()),
+                          );
+                          isExactDuplicate = exact.name.isNotEmpty;
+                          duplicateNameFound = exact.name;
+                        }
+                      });
+                    },
+                  ),
+                  // Dropdown / Preview Nama yang Mirip
+                  if (liveSuggestions.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF8FAFC),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0xFFCBD5E1)),
+                      ),
+                      padding: const EdgeInsets.all(10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Row(
+                            children: [
+                              Icon(Icons.search_rounded, size: 14, color: Color(0xFF64748B)),
+                              SizedBox(width: 5),
+                              Text(
+                                'Pelanggan terdaftar yang mirip (klik untuk memilih):',
+                                style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF475569)),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          ...liveSuggestions.map((existingCust) {
+                            final isExact = existingCust.name.trim().toLowerCase() == nameCtrl.text.trim().toLowerCase();
+                            return InkWell(
+                              onTap: () {
+                                Navigator.pop(dialogCtx, existingCust);
+                              },
+                              borderRadius: BorderRadius.circular(6),
+                              child: Container(
+                                margin: const EdgeInsets.only(bottom: 4),
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                decoration: BoxDecoration(
+                                  color: isExact ? const Color(0xFFEFF6FF) : Colors.white,
+                                  borderRadius: BorderRadius.circular(6),
+                                  border: Border.all(
+                                    color: isExact ? const Color(0xFF3B82F6) : const Color(0xFFE2E8F0),
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    CircleAvatar(
+                                      radius: 12,
+                                      backgroundColor: isExact ? const Color(0xFF3B82F6) : const Color(0xFFE2E8F0),
+                                      child: Icon(
+                                        Icons.person,
+                                        size: 14,
+                                        color: isExact ? Colors.white : const Color(0xFF64748B),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            existingCust.name,
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.bold,
+                                              color: isExact ? const Color(0xFF1D4ED8) : const Color(0xFF0F172A),
+                                            ),
+                                          ),
+                                          Text(
+                                            existingCust.phone.isNotEmpty ? existingCust.phone : 'Tanpa No. WhatsApp',
+                                            style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFF2563EB),
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: const Text(
+                                        'Pilih',
+                                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.white),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          }),
+                        ],
+                      ),
+                    ),
+                  ],
+                  // Inline Duplicate Warning (Tampil di depan, TIDAK KETUTUPAN popup!)
+                  if (isExactDuplicate) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFEF2F2),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0xFFFECACA)),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Icon(Icons.warning_amber_rounded, color: Color(0xFFDC2626), size: 18),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Nama "$duplicateNameFound" sudah ada di database. Klik tombol "Pilih" di atas jika orang yang sama, atau beri nama pembeda (contoh: "$duplicateNameFound 2").',
+                              style: const TextStyle(fontSize: 11.5, color: Color(0xFF991B1B), height: 1.35),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: phoneCtrl,
+                    keyboardType: TextInputType.phone,
+                    decoration: StyleConstants.inputDecoration('Nomor WhatsApp *', Icons.phone_rounded, prefixText: '+62 '),
+                  ),
+                ],
+              ),
+            ),
           ),
-        ],
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogCtx, null),
+              child: const Text('Batal', style: TextStyle(color: StyleConstants.textMuted)),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: StyleConstants.primaryColor,
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                elevation: 0,
+              ),
+              onPressed: () async {
+                final trimmedName = nameCtrl.text.trim();
+                if (trimmedName.isEmpty) {
+                  return;
+                }
+
+                // Cek duplikasi nama pelanggan (case-insensitive)
+                final isDuplicate = await _databaseHelper.checkIfCustomerNameExists(trimmedName);
+                if (isDuplicate) {
+                  setQuickState(() {
+                    isExactDuplicate = true;
+                    duplicateNameFound = trimmedName;
+                  });
+                  return;
+                }
+
+                Navigator.pop(dialogCtx, true);
+              },
+              child: const Text('Simpan Data Baru', style: TextStyle(fontWeight: FontWeight.bold)),
+            ),
+          ],
+        ),
       ),
     );
+
+    // If an existing customer was selected from the live preview:
+    if (result is Customer) {
+      return result;
+    }
 
     if (result == true) {
       String phone = phoneCtrl.text.trim();
@@ -957,6 +1146,9 @@ class _PesanPageState extends State<PesanPage> {
   // INTEGRATED DIRECT CHECKOUT & PAYMENT ENGINE
   // =========================================================
   Future<void> _processAllInOneCheckout() async {
+    // Anti-exploit guard: enforce loyalty validity immediately before checkout calculation
+    _syncLoyaltyClaimState();
+
     final total = _calculateTotal();
     final totalItems = _calculateTotalItems();
 
@@ -2583,39 +2775,48 @@ class _PesanPageState extends State<PesanPage> {
 
           // Loyalty Claim Option Card (Super clean & prominent when eligible)
           if (_customerNameController.text.isNotEmpty && _canClaimCuciGratis) ...[
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: _claimFreeWash ? const Color(0xFFFFFBEB) : Colors.white,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(
-                  color: _claimFreeWash ? const Color(0xFFF59E0B) : const Color(0xFFCBD5E1),
-                  width: _claimFreeWash ? 1.5 : 1,
-                ),
-              ),
-              child: Row(
-                children: [
-                  const Icon(Icons.card_giftcard_rounded, size: 18, color: Color(0xFFD97706)),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      _cartHasWashItem
-                          ? 'Pakai 1x Cuci Gratis (Tersedia Kupon $activeStamps/$_loyaltyThreshold)'
-                          : 'Tersedia 1x Cuci Gratis ($activeStamps/$_loyaltyThreshold) — Tambah paket cuci untuk klaim!',
-                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF78350F)),
+            Builder(
+              builder: (context) {
+                final isSameTransactionEarned = activeStamps < _loyaltyThreshold;
+                final cartWashes = _cartWashQuantity;
+                final bannerText = _cartHasWashItem
+                    ? (isSameTransactionEarned
+                        ? 'Klaim 1x Cuci Gratis Langsung! ($cartWashes cucian mencukupi target $_loyaltyThreshold kupon)'
+                        : 'Pakai 1x Cuci Gratis (Tersedia Kupon $activeStamps/$_loyaltyThreshold)')
+                    : 'Tersedia 1x Cuci Gratis ($activeStamps/$_loyaltyThreshold) — Tambah paket cuci untuk klaim!';
+                return Container(
+                  margin: const EdgeInsets.only(top: 10),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: _claimFreeWash ? const Color(0xFFFFFBEB) : Colors.white,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: _claimFreeWash ? const Color(0xFFF59E0B) : const Color(0xFFCBD5E1),
+                      width: _claimFreeWash ? 1.5 : 1,
                     ),
                   ),
-                  if (_cartHasWashItem)
-                    Checkbox(
-                      value: _claimFreeWash,
-                      activeColor: const Color(0xFFD97706),
-                      onChanged: (val) {
-                        setState(() => _claimFreeWash = val ?? false);
-                      },
-                    ),
-                ],
-              ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.card_giftcard_rounded, size: 18, color: Color(0xFFD97706)),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          bannerText,
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF78350F)),
+                        ),
+                      ),
+                      if (_cartHasWashItem)
+                        Checkbox(
+                          value: _claimFreeWash,
+                          activeColor: const Color(0xFFD97706),
+                          onChanged: (val) {
+                            setState(() => _claimFreeWash = val ?? false);
+                          },
+                        ),
+                    ],
+                  ),
+                );
+              },
             ),
           ],
         ],
@@ -2726,6 +2927,7 @@ class _PesanPageState extends State<PesanPage> {
                     onTap: () => setState(() {
                       _quantities[item.id ?? 0] = 0;
                       _cartItemOrder.remove(item.id);
+                      _syncLoyaltyClaimState();
                     }),
                     child: const Icon(Icons.close_rounded, size: 18, color: StyleConstants.dangerColor),
                   ),
@@ -2854,6 +3056,7 @@ class _PesanPageState extends State<PesanPage> {
                   onTap: () => setState(() {
                     _quantities[item.id ?? 0] = 0;
                     _cartItemOrder.remove(item.id);
+                    _syncLoyaltyClaimState();
                   }),
                   child: const Icon(Icons.close_rounded, size: 18, color: StyleConstants.dangerColor),
                 ),

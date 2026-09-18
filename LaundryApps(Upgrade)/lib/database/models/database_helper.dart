@@ -905,12 +905,14 @@ class DatabaseHelper {
           // washQty strictly counts paid wash items that earn loyalty (price > 0 && earnLoyalty)
           final int paidWashQty = washQty;
 
+          // Add newly earned stamps from paid items FIRST before deducting redeemed stamps
+          int totalActiveStamps = activeStamps + paidWashQty;
           if (order.loyaltyClaimed) {
-            activeStamps = (activeStamps - order.stampsUsed).clamp(0, 999999);
+            totalActiveStamps = (totalActiveStamps - order.stampsUsed).clamp(0, 999999);
             rewardsClaimed += 1;
           }
 
-          activeStamps += paidWashQty;
+          activeStamps = totalActiveStamps;
           lifetimeWash += paidWashQty;
           lifetimeDry += dryQty;
           lifetimeStore += storeQty;
