@@ -284,7 +284,17 @@ class _HubungiPelangganScreenState extends State<HubungiPelangganScreen> {
     final bizName = prefs.getString('biz_name')?.trim();
     final displayBizName = (bizName != null && bizName.isNotEmpty) ? bizName : 'Smart Laundry';
 
-    final defaultMessage = "Halo Kak ${order.customerName},\n\nPesanan Laundry Anda dengan Nota #${order.id} telah *SELESAI* dan siap untuk diambil/diantarkan.\n\nTerima kasih banyak telah mencuci di $displayBizName!";
+    final rawSelesai = prefs.getString('wa_pelanggan_selesai_template');
+    final defaultMessage = (rawSelesai != null && rawSelesai.trim().isNotEmpty)
+        ? rawSelesai
+            .replaceAll('{name}', order.customerName)
+            .replaceAll('{nama}', order.customerName)
+            .replaceAll('{nota}', ' (Nota #${order.id})')
+            .replaceAll('{order_id}', '#${order.id}')
+            .replaceAll('{toko}', displayBizName)
+            .replaceAll('{store_name}', displayBizName)
+            .replaceAll('{laundry}', displayBizName)
+        : "Halo Kak ${order.customerName},\n\nPesanan Laundry Anda dengan Nota #${order.id} telah *SELESAI* dan siap untuk diambil/diantarkan.\n\nTerima kasih banyak telah mencuci di $displayBizName!";
     final msgCtrl = TextEditingController(text: defaultMessage);
     bool isProcessing = false;
 

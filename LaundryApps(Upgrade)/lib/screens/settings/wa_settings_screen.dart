@@ -23,9 +23,29 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
   String? _qrMessage;
   Timer? _qrRefreshTimer;
 
+  // Default Template Constants (Selalu terisi & bisa diedit / reset)
+  static const String defaultCucianMasuk =
+      'Halo Kak {name}, cucian Anda sudah masuk ke antrian/mesin cuci di {toko}.';
+  static const String defaultCucianMulai =
+      'Halo Kak {name}, cucianmu di {mesin} sudah mulai diproses ya. Estimasi selesai sekitar {estimasi} (± jam {jam_selesai}). Kami akan kirim pesan lagi kalau sudah selesai!';
+  static const String defaultCucianSelesai =
+      'Halo Kak {name}, cucianmu di {mesin} sudah selesai! Silakan diambil di {toko} ya. Terima kasih!';
+
+  static const String defaultPelangganDiambil =
+      'Halo Kak {name},\n\nLaundry Anda{nota} sudah rapi, bersih, dan wangi! Silakan diambil di outlet {toko} pada jam operasional kami ya Kak.\n\nTerima kasih!';
+  static const String defaultPelangganSelesai =
+      'Halo Kak {name},\n\nPemberitahuan dari {toko}:\nCucian Anda{nota} telah *SELESAI* dan siap untuk diambil / diantarkan.\n\nTerima kasih telah mencuci di {toko}!';
+  static const String defaultPelangganProses =
+      'Halo Kak {name},\n\nPesanan Laundry Anda{nota} saat ini sedang kami proses dengan cermat dan higienis. Kami akan mengabari kembali saat cucian selesai.\n\nSalam hangat, {toko}.';
+
+  static const String defaultNotaHeader =
+      'Halo Kak *{name}*, berikut adalah rincian pesanan cuci Kakak di {toko}:';
+  static const String defaultNotaFooter =
+      '*INFORMASI:* Kakak akan menerima pesan WhatsApp otomatis ketika proses pencucian dimulai dan setelah selesai/siap diambil.\n=========================\nTerima kasih telah mempercayakan pakaian Kakak kepada kami.';
+
   // Live WhatsApp Canvas Preview States
   bool _showCanvasPreview = true;
-  String _previewMode = 'cucian_masuk'; // 'cucian_masuk', 'cucian_mulai', 'cucian_selesai', 'welcome_poll'
+  String _previewMode = 'cucian_masuk'; // 'cucian_masuk', 'cucian_mulai', 'cucian_selesai', 'pelanggan_diambil', 'pelanggan_selesai', 'pelanggan_proses', 'nota_digital', 'welcome_poll'
   String _bizName = 'Smart Laundry';
   int? _simulatedPollSelectedIndex;
 
@@ -37,10 +57,19 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
   bool _waMasterEnabled = true;
   bool _waMachineNotificationsEnabled = true;
 
-  // Templates controllers
+  // Machine auto-notification controllers
   final TextEditingController _cucianMasukController = TextEditingController();
   final TextEditingController _cucianMulaiController = TextEditingController();
   final TextEditingController _cucianSelesaiController = TextEditingController();
+
+  // Customer manual message controllers (Data Pelanggan & Hubungi Kasir)
+  final TextEditingController _pelangganDiambilController = TextEditingController();
+  final TextEditingController _pelangganSelesaiController = TextEditingController();
+  final TextEditingController _pelangganProsesController = TextEditingController();
+
+  // Digital Receipt / Nota Message Controllers
+  final TextEditingController _notaHeaderController = TextEditingController();
+  final TextEditingController _notaFooterController = TextEditingController();
 
   // Chatbot controllers
   bool _chatbotEnabled = true;
@@ -60,10 +89,27 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
   void initState() {
     super.initState();
     _testPhoneCtrl.text = '6289522584477'; // default
+
+    // POSISI SUDAH DIKETIK / PRE-POPULATED (bukan teks kosong ber-placeholder bg)
+    _cucianMasukController.text = defaultCucianMasuk;
+    _cucianMulaiController.text = defaultCucianMulai;
+    _cucianSelesaiController.text = defaultCucianSelesai;
+    _pelangganDiambilController.text = defaultPelangganDiambil;
+    _pelangganSelesaiController.text = defaultPelangganSelesai;
+    _pelangganProsesController.text = defaultPelangganProses;
+    _notaHeaderController.text = defaultNotaHeader;
+    _notaFooterController.text = defaultNotaFooter;
+
     _cucianMasukController.addListener(_onTemplateChanged);
     _cucianMulaiController.addListener(_onTemplateChanged);
     _cucianSelesaiController.addListener(_onTemplateChanged);
+    _pelangganDiambilController.addListener(_onTemplateChanged);
+    _pelangganSelesaiController.addListener(_onTemplateChanged);
+    _pelangganProsesController.addListener(_onTemplateChanged);
+    _notaHeaderController.addListener(_onTemplateChanged);
+    _notaFooterController.addListener(_onTemplateChanged);
     _chatbotWelcomeController.addListener(_onTemplateChanged);
+
     _loadWaStatus();
     _loadTemplates();
     // Only poll WA QR/connection status while on this settings screen and waiting for scan
@@ -142,11 +188,23 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
     _cucianMasukController.removeListener(_onTemplateChanged);
     _cucianMulaiController.removeListener(_onTemplateChanged);
     _cucianSelesaiController.removeListener(_onTemplateChanged);
+    _pelangganDiambilController.removeListener(_onTemplateChanged);
+    _pelangganSelesaiController.removeListener(_onTemplateChanged);
+    _pelangganProsesController.removeListener(_onTemplateChanged);
+    _notaHeaderController.removeListener(_onTemplateChanged);
+    _notaFooterController.removeListener(_onTemplateChanged);
     _chatbotWelcomeController.removeListener(_onTemplateChanged);
+
     _qrRefreshTimer?.cancel();
+
     _cucianMasukController.dispose();
     _cucianMulaiController.dispose();
     _cucianSelesaiController.dispose();
+    _pelangganDiambilController.dispose();
+    _pelangganSelesaiController.dispose();
+    _pelangganProsesController.dispose();
+    _notaHeaderController.dispose();
+    _notaFooterController.dispose();
     _chatbotWelcomeController.dispose();
     _testPhoneCtrl.dispose();
     super.dispose();
@@ -193,19 +251,41 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
   }
 
   Future<void> _loadTemplates() async {
+    String getVal(String? val, String def) {
+      if (val != null && val.trim().isNotEmpty) return val;
+      return def;
+    }
+
     try {
+      final prefs = await SharedPreferences.getInstance();
+      final bizName = prefs.getString('biz_name')?.trim() ?? 'Smart Laundry';
+
+      // 1. Initial load from local SharedPreferences if already saved
+      _cucianMasukController.text = getVal(prefs.getString('wa_cucian_masuk_template'), defaultCucianMasuk);
+      _cucianMulaiController.text = getVal(prefs.getString('wa_cucian_mulai_template'), defaultCucianMulai);
+      _cucianSelesaiController.text = getVal(prefs.getString('wa_cucian_selesai_template'), defaultCucianSelesai);
+      _pelangganDiambilController.text = getVal(prefs.getString('wa_pelanggan_diambil_template'), defaultPelangganDiambil);
+      _pelangganSelesaiController.text = getVal(prefs.getString('wa_pelanggan_selesai_template'), defaultPelangganSelesai);
+      _pelangganProsesController.text = getVal(prefs.getString('wa_pelanggan_proses_template'), defaultPelangganProses);
+      _notaHeaderController.text = getVal(prefs.getString('wa_nota_digital_header_template'), defaultNotaHeader);
+      _notaFooterController.text = getVal(prefs.getString('wa_nota_digital_footer_template'), defaultNotaFooter);
+
+      // 2. Fetch latest server configuration from /api/config
       final uri = Uri.parse('${_statusService.dashboardUrl}/api/config');
       final resp = await http.get(uri).timeout(const Duration(seconds: 5));
       if (resp.statusCode == 200) {
         final data = json.decode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
         final templates = data['wa_templates'] as Map<String, dynamic>?;
         if (templates != null) {
-          _cucianMasukController.text = templates['cucian_masuk'] ?? '';
-          _cucianMulaiController.text = templates['cucian_mulai'] ?? '';
-          _cucianSelesaiController.text = templates['cucian_selesai'] ?? '';
+          _cucianMasukController.text = getVal(templates['cucian_masuk'], _cucianMasukController.text);
+          _cucianMulaiController.text = getVal(templates['cucian_mulai'], _cucianMulaiController.text);
+          _cucianSelesaiController.text = getVal(templates['cucian_selesai'], _cucianSelesaiController.text);
+          _pelangganDiambilController.text = getVal(templates['pelanggan_diambil'], _pelangganDiambilController.text);
+          _pelangganSelesaiController.text = getVal(templates['pelanggan_selesai'], _pelangganSelesaiController.text);
+          _pelangganProsesController.text = getVal(templates['pelanggan_proses'], _pelangganProsesController.text);
+          _notaHeaderController.text = getVal(templates['nota_digital_header'], _notaHeaderController.text);
+          _notaFooterController.text = getVal(templates['nota_digital_footer'], _notaFooterController.text);
         }
-        final prefs = await SharedPreferences.getInstance();
-        final bizName = prefs.getString('biz_name')?.trim() ?? 'Smart Laundry';
         if (mounted) {
           setState(() {
             _bizName = bizName;
@@ -236,6 +316,11 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
             'cucian_masuk': _cucianMasukController.text,
             'cucian_mulai': _cucianMulaiController.text,
             'cucian_selesai': _cucianSelesaiController.text,
+            'pelanggan_diambil': _pelangganDiambilController.text,
+            'pelanggan_selesai': _pelangganSelesaiController.text,
+            'pelanggan_proses': _pelangganProsesController.text,
+            'nota_digital_header': _notaHeaderController.text,
+            'nota_digital_footer': _notaFooterController.text,
           },
           'chatbot_enabled': _chatbotEnabled,
           'chatbot_welcome_message': _chatbotWelcomeController.text,
@@ -253,6 +338,11 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
         await prefs.setString('wa_cucian_masuk_template', _cucianMasukController.text);
         await prefs.setString('wa_cucian_mulai_template', _cucianMulaiController.text);
         await prefs.setString('wa_cucian_selesai_template', _cucianSelesaiController.text);
+        await prefs.setString('wa_pelanggan_diambil_template', _pelangganDiambilController.text);
+        await prefs.setString('wa_pelanggan_selesai_template', _pelangganSelesaiController.text);
+        await prefs.setString('wa_pelanggan_proses_template', _pelangganProsesController.text);
+        await prefs.setString('wa_nota_digital_header_template', _notaHeaderController.text);
+        await prefs.setString('wa_nota_digital_footer_template', _notaFooterController.text);
         await prefs.setBool('wa_chatbot_enabled', _chatbotEnabled);
         await prefs.setString('wa_chatbot_welcome_message', _chatbotWelcomeController.text);
         await prefs.setInt('wa_chatbot_welcome_cooldown', _chatbotWelcomeCooldown);
@@ -261,7 +351,7 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
 
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Pengaturan WhatsApp berhasil disimpan.'), backgroundColor: Colors.green),
+            const SnackBar(content: Text('Semua template & pengaturan WhatsApp berhasil disimpan.'), backgroundColor: Colors.green),
           );
         }
       } else {
@@ -627,306 +717,434 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
 
   Widget _buildEditorPanel() {
     return DefaultTabController(
-      length: 2,
+      length: 3,
       child: Container(
         color: backgroundColor,
         child: Padding(
           padding: const EdgeInsets.all(28),
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Master Switch Banner
+              Container(
+                margin: const EdgeInsets.only(bottom: 16),
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                decoration: BoxDecoration(
+                  color: _waMasterEnabled ? const Color(0xFFECFDF5) : const Color(0xFFFEF2F2),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: _waMasterEnabled ? const Color(0xFFA7F3D0) : const Color(0xFFFECACA)),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      _waMasterEnabled ? Icons.chat_rounded : Icons.block_rounded,
+                      color: _waMasterEnabled ? const Color(0xFF059669) : const Color(0xFFDC2626),
+                      size: 26,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Master Switch: Semua Fitur WhatsApp',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13.5,
+                              color: _waMasterEnabled ? const Color(0xFF065F46) : const Color(0xFF991B1B),
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _waMasterEnabled
+                                ? 'Fitur WhatsApp aktif (notifikasi mesin, pesan pelanggan & chatbot beroperasi).'
+                                : 'Seluruh fitur WhatsApp dinonaktifkan total (tidak ada pesan keluar & bot mati).',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: _waMasterEnabled ? const Color(0xFF047857) : const Color(0xFFB91C1C),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Switch(
+                      value: _waMasterEnabled,
+                      activeColor: const Color(0xFF10B981),
+                      onChanged: (val) {
+                        setState(() {
+                          _waMasterEnabled = val;
+                        });
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                decoration: const BoxDecoration(
+                  border: Border(bottom: BorderSide(color: Color(0xFFE2E8F0))),
+                ),
+                child: const TabBar(
+                  labelColor: Color(0xFF4E80EE),
+                  unselectedLabelColor: Color(0xFF64748B),
+                  indicatorColor: Color(0xFF4E80EE),
+                  indicatorWeight: 3,
+                  labelStyle: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                  tabs: [
+                    Tab(
+                      icon: Icon(Icons.precision_manufacturing_rounded, size: 18),
+                      text: 'Notifikasi Mesin',
+                    ),
+                    Tab(
+                      icon: Icon(Icons.people_alt_rounded, size: 18),
+                      text: 'Data Pelanggan & Struk',
+                    ),
+                    Tab(
+                      icon: Icon(Icons.smart_toy_rounded, size: 18),
+                      text: 'Chatbot Auto-Reply',
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
+              Expanded(
+                child: TabBarView(
+                  children: [
+                    // TAB 1: Notifikasi Otomatis Mesin
+                    SingleChildScrollView(
+                      child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          // Master Switch Banner
                           Container(
-                            margin: const EdgeInsets.only(bottom: 16),
+                            margin: const EdgeInsets.only(bottom: 20),
                             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                             decoration: BoxDecoration(
-                              color: _waMasterEnabled ? const Color(0xFFECFDF5) : const Color(0xFFFEF2F2),
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(color: _waMasterEnabled ? const Color(0xFFA7F3D0) : const Color(0xFFFECACA)),
+                              color: _waMachineNotificationsEnabled ? const Color(0xFFF8FAFC) : const Color(0xFFFFFBEB),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: _waMachineNotificationsEnabled ? const Color(0xFFE2E8F0) : const Color(0xFFFDE68A),
+                              ),
                             ),
                             child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
                               children: [
-                                Icon(
-                                  _waMasterEnabled ? Icons.chat_rounded : Icons.block_rounded,
-                                  color: _waMasterEnabled ? const Color(0xFF059669) : const Color(0xFFDC2626),
-                                  size: 26,
-                                ),
-                                const SizedBox(width: 12),
                                 Expanded(
                                   child: Column(
                                     crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
                                       Text(
-                                        'Master Switch: Semua Fitur WhatsApp',
+                                        'Aktifkan Notifikasi Mesin Otomatis',
                                         style: TextStyle(
                                           fontWeight: FontWeight.bold,
                                           fontSize: 13.5,
-                                          color: _waMasterEnabled ? const Color(0xFF065F46) : const Color(0xFF991B1B),
+                                          color: _waMachineNotificationsEnabled ? const Color(0xFF0F172A) : const Color(0xFF92400E),
                                         ),
                                       ),
                                       const SizedBox(height: 2),
                                       Text(
-                                        _waMasterEnabled
-                                            ? 'Fitur WhatsApp aktif (notifikasi mesin & chatbot beroperasi sesuai tab di bawah).'
-                                            : 'Seluruh fitur WhatsApp dinonaktifkan total (tidak ada notifikasi & bot mati).',
+                                        _waMachineNotificationsEnabled
+                                            ? 'Kirim pesan otomatis saat cucian masuk, mulai berputar, atau selesai.'
+                                            : 'Notifikasi mesin dinonaktifkan (pesan otomatis mesin tidak akan dikirim).',
                                         style: TextStyle(
                                           fontSize: 11.5,
-                                          color: _waMasterEnabled ? const Color(0xFF047857) : const Color(0xFFB91C1C),
+                                          color: _waMachineNotificationsEnabled ? const Color(0xFF64748B) : const Color(0xFFB45309),
                                         ),
                                       ),
                                     ],
                                   ),
                                 ),
                                 Switch(
-                                  value: _waMasterEnabled,
-                                  activeColor: const Color(0xFF10B981),
-                                  onChanged: (val) {
-                                    setState(() {
-                                      _waMasterEnabled = val;
-                                    });
-                                  },
+                                  value: _waMachineNotificationsEnabled,
+                                  onChanged: _waMasterEnabled
+                                      ? (val) {
+                                          setState(() {
+                                            _waMachineNotificationsEnabled = val;
+                                          });
+                                        }
+                                      : null,
+                                  activeColor: primaryColor,
                                 ),
                               ],
                             ),
                           ),
-                          Container(
-                            decoration: const BoxDecoration(
-                              border: Border(bottom: BorderSide(color: Color(0xFFE2E8F0))),
+                          if (_waMachineNotificationsEnabled) ...[
+                            const Text(
+                              'Template Pesan Otomatis Mesin',
+                              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
                             ),
-                            child: const TabBar(
-                              labelColor: Color(0xFF4E80EE),
-                              unselectedLabelColor: Color(0xFF64748B),
-                              indicatorColor: Color(0xFF4E80EE),
-                              indicatorWeight: 3,
-                              labelStyle: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-                              tabs: [
-                                Tab(
-                                  icon: Icon(Icons.edit_note_rounded, size: 18),
-                                  text: 'Notifikasi Otomatis Mesin',
-                                ),
-                                Tab(
-                                  icon: Icon(Icons.smart_toy_rounded, size: 18),
-                                  text: 'Chatbot Auto-Reply',
-                                ),
-                              ],
+                            const SizedBox(height: 6),
+                            const Text(
+                              'Teks sudah otomatis terisi dan siap diedit langsung di bawah. Klik tombol tag untuk menyisipkan variabel dinamis.',
+                              style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B), height: 1.45),
                             ),
-                          ),
-                          const SizedBox(height: 20),
-                          Expanded(
-                            child: TabBarView(
-                              children: [
-                                // Tab 1: Notifikasi Otomatis Mesin
-                                SingleChildScrollView(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                                    children: [
-                                      Container(
-                                        margin: const EdgeInsets.only(bottom: 20),
-                                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                                        decoration: BoxDecoration(
-                                          color: _waMachineNotificationsEnabled ? const Color(0xFFF8FAFC) : const Color(0xFFFFFBEB),
-                                          borderRadius: BorderRadius.circular(12),
-                                          border: Border.all(
-                                            color: _waMachineNotificationsEnabled ? const Color(0xFFE2E8F0) : const Color(0xFFFDE68A),
-                                          ),
-                                        ),
-                                        child: Row(
-                                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                          children: [
-                                            Expanded(
-                                              child: Column(
-                                                crossAxisAlignment: CrossAxisAlignment.start,
-                                                children: [
-                                                  Text(
-                                                    'Aktifkan Notifikasi Mesin Otomatis',
-                                                    style: TextStyle(
-                                                      fontWeight: FontWeight.bold,
-                                                      fontSize: 13.5,
-                                                      color: _waMachineNotificationsEnabled ? const Color(0xFF0F172A) : const Color(0xFF92400E),
-                                                    ),
-                                                  ),
-                                                  const SizedBox(height: 2),
-                                                  Text(
-                                                    _waMachineNotificationsEnabled
-                                                        ? 'Kirim pesan otomatis saat cucian masuk, mulai berputar, atau selesai.'
-                                                        : 'Notifikasi mesin dinonaktifkan (pesan otomatis mesin tidak akan dikirim).',
-                                                    style: TextStyle(
-                                                      fontSize: 11.5,
-                                                      color: _waMachineNotificationsEnabled ? const Color(0xFF64748B) : const Color(0xFFB45309),
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ),
-                                            Switch(
-                                              value: _waMachineNotificationsEnabled,
-                                              onChanged: _waMasterEnabled
-                                                  ? (val) {
-                                                      setState(() {
-                                                        _waMachineNotificationsEnabled = val;
-                                                      });
-                                                    }
-                                                  : null,
-                                              activeColor: primaryColor,
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                      if (_waMachineNotificationsEnabled) ...[
-                                        const Text(
-                                          'Template Pesan WhatsApp',
-                                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
-                                        ),
-                                        const SizedBox(height: 8),
-                                        const Text(
-                                          'Atur pesan yang akan dikirim secara otomatis. Gunakan tag {name} untuk nama pelanggan, {mesin} untuk nama mesin cuci, dan {estimasi} untuk sisa waktu.',
-                                          style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B), height: 1.45),
-                                        ),
-                                        const SizedBox(height: 24),
-                                        _templateField(
-                                          label: '1. Pesan Saat Cucian Masuk (Sebelum Mulai)',
-                                          controller: _cucianMasukController,
-                                          hint: 'Contoh: Halo Kak {name}, cucian anda sudah masuk ke mesin cuci...',
-                                        ),
-                                        const SizedBox(height: 20),
-                                        _templateField(
-                                          label: '2. Pesan Saat Cucian Mulai Berputar (Running)',
-                                          controller: _cucianMulaiController,
-                                          hint: 'Contoh: Halo Kak {name}, cucianmu di {mesin} sudah mulai diproses, estimasi selesai {estimasi}...',
-                                        ),
-                                        const SizedBox(height: 20),
-                                        _templateField(
-                                          label: '3. Pesan Saat Cucian Selesai',
-                                          controller: _cucianSelesaiController,
-                                          hint: 'Contoh: Halo Kak {name}, cucianmu di {mesin} sudah selesai! Silakan diambil...',
-                                        ),
-                                        const SizedBox(height: 20),
-                                      ],
-                                    ],
-                                  ),
-                                ),
-                                // Tab 2: Chatbot Auto-Reply
-                                SingleChildScrollView(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                                    children: [
-                                      Container(
-                                        margin: const EdgeInsets.only(bottom: 20),
-                                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                                        decoration: BoxDecoration(
-                                          color: _chatbotEnabled ? const Color(0xFFF8FAFC) : const Color(0xFFFFFBEB),
-                                          borderRadius: BorderRadius.circular(12),
-                                          border: Border.all(
-                                            color: _chatbotEnabled ? const Color(0xFFE2E8F0) : const Color(0xFFFDE68A),
-                                          ),
-                                        ),
-                                        child: Row(
-                                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                          children: [
-                                            Expanded(
-                                              child: Column(
-                                                crossAxisAlignment: CrossAxisAlignment.start,
-                                                children: [
-                                                  Text(
-                                                    'Aktifkan Chatbot Auto-Reply',
-                                                    style: TextStyle(
-                                                      fontWeight: FontWeight.bold,
-                                                      fontSize: 13.5,
-                                                      color: _chatbotEnabled ? const Color(0xFF0F172A) : const Color(0xFF92400E),
-                                                    ),
-                                                  ),
-                                                  const SizedBox(height: 2),
-                                                  Text(
-                                                    _chatbotEnabled
-                                                        ? 'Bot otomatis membalas chat masuk pelanggan dengan polling menu.'
-                                                        : 'Chatbot dinonaktifkan (kasir dapat chat manual tanpa gangguan balasan bot).',
-                                                    style: TextStyle(
-                                                      fontSize: 11.5,
-                                                      color: _chatbotEnabled ? const Color(0xFF64748B) : const Color(0xFFB45309),
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ),
-                                            Switch(
-                                              value: _chatbotEnabled,
-                                              onChanged: _waMasterEnabled
-                                                  ? (val) {
-                                                      setState(() {
-                                                        _chatbotEnabled = val;
-                                                      });
-                                                    }
-                                                  : null,
-                                              activeColor: primaryColor,
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                      if (_chatbotEnabled) ...[
-                                        _templateField(
-                                          label: 'Pesan Sambutan (Judul Welcome Poll):',
-                                          controller: _chatbotWelcomeController,
-                                          hint: 'Halo! Selamat datang di Toko Laundry kami...',
-                                        ),
-                                        const SizedBox(height: 20),
-                                        Row(
-                                          crossAxisAlignment: CrossAxisAlignment.start,
-                                          children: [
-                                            Expanded(
-                                              child: _cooldownField(
-                                                label: 'Jeda Sambutan:',
-                                                value: _chatbotWelcomeCooldown,
-                                                helperText: 'Jeda waktu sebelum bot mengirim kembali menu utama ke pelanggan yang sama.',
-                                                onChanged: (val) {
-                                                  setState(() {
-                                                    _chatbotWelcomeCooldown = val;
-                                                  });
-                                                },
-                                              ),
-                                            ),
-                                            const SizedBox(width: 16),
-                                            Expanded(
-                                              child: _cooldownField(
-                                                label: 'Jeda saat Chat Manual:',
-                                                value: _chatbotStaffCooldown,
-                                                helperText: 'Chatbot dinonaktifkan sementara ketika kasir membalas chat secara manual.',
-                                                onChanged: (val) {
-                                                  setState(() {
-                                                    _chatbotStaffCooldown = val;
-                                                  });
-                                                },
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 24),
-                                        _buildChatbotMenuEditor(),
-                                        const SizedBox(height: 20),
-                                      ],
-                                    ],
-                                  ),
-                                ),
-                              ],
+                            const SizedBox(height: 20),
+                            _templateField(
+                              label: '1. Pesan Saat Cucian Masuk (Sebelum Mulai Antrian)',
+                              controller: _cucianMasukController,
+                              defaultVal: defaultCucianMasuk,
+                              previewMode: 'cucian_masuk',
+                              subtitle: 'Dikirim saat pesanan/antrian cucian pertama kali didaftarkan ke mesin.',
+                              tags: const ['{name}', '{mesin}', '{toko}', '{nota}'],
                             ),
-                          ),
-                          const SizedBox(height: 16),
-                          ElevatedButton.icon(
-                            onPressed: _saveTemplates,
-                            icon: const Icon(Icons.save_rounded, size: 18, color: Colors.white),
-                            label: const Text('Simpan Pengaturan', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: primaryColor,
-                              foregroundColor: Colors.white,
-                              elevation: 0,
-                              shadowColor: Colors.transparent,
-                              padding: const EdgeInsets.symmetric(vertical: 18),
-                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                            _templateField(
+                              label: '2. Pesan Saat Cucian Mulai Berputar (Running)',
+                              controller: _cucianMulaiController,
+                              defaultVal: defaultCucianMulai,
+                              previewMode: 'cucian_mulai',
+                              subtitle: 'Dikirim saat mesin mulai berjalan dengan estimasi waktu & jam selesai.',
+                              tags: const ['{name}', '{mesin}', '{estimasi}', '{jam_selesai}', '{toko}'],
                             ),
-                          ),
+                            _templateField(
+                              label: '3. Pesan Saat Cucian Selesai Diproses',
+                              controller: _cucianSelesaiController,
+                              defaultVal: defaultCucianSelesai,
+                              previewMode: 'cucian_selesai',
+                              subtitle: 'Dikirim otomatis saat mesin selesai atau waktu tinggal <= 3 menit.',
+                              tags: const ['{name}', '{mesin}', '{toko}', '{nota}'],
+                            ),
+                          ],
                         ],
                       ),
                     ),
-                  ),
+
+                    // TAB 2: Data Pelanggan & Struk Nota Digital
+                    SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          // Seksi 1: Data Pelanggan Manual Preset
+                          Container(
+                            padding: const EdgeInsets.all(16),
+                            margin: const EdgeInsets.only(bottom: 20),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFF8FAFC),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: const Color(0xFFE2E8F0)),
+                            ),
+                            child: const Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Icon(Icons.mark_chat_unread_rounded, size: 20, color: Color(0xFF10B981)),
+                                    SizedBox(width: 8),
+                                    Text(
+                                      'Preset Pesan Menu Data Pelanggan',
+                                      style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                                    ),
+                                  ],
+                                ),
+                                SizedBox(height: 4),
+                                Text(
+                                  'Pesan di bawah otomatis digunakan sebagai pilihan preset tombol di dialog "Kirim WA" pada Data Pelanggan & Hubungi Pelanggan.',
+                                  style: TextStyle(fontSize: 12, color: Color(0xFF64748B), height: 1.4),
+                                ),
+                              ],
+                            ),
+                          ),
+                          _templateField(
+                            label: '1. Preset Template "Siap Diambil"',
+                            controller: _pelangganDiambilController,
+                            defaultVal: defaultPelangganDiambil,
+                            previewMode: 'pelanggan_diambil',
+                            subtitle: 'Preset untuk memberi tahu bahwa pakaian sudah rapi, wangi, dan siap diambil.',
+                            tags: const ['{name}', '{nota}', '{toko}'],
+                          ),
+                          _templateField(
+                            label: '2. Preset Template "Cucian Selesai"',
+                            controller: _pelangganSelesaiController,
+                            defaultVal: defaultPelangganSelesai,
+                            previewMode: 'pelanggan_selesai',
+                            subtitle: 'Preset pemberitahuan resmi bahwa pakaian telah selesai dicuci.',
+                            tags: const ['{name}', '{nota}', '{toko}'],
+                          ),
+                          _templateField(
+                            label: '3. Preset Template "Dalam Proses"',
+                            controller: _pelangganProsesController,
+                            defaultVal: defaultPelangganProses,
+                            previewMode: 'pelanggan_proses',
+                            subtitle: 'Preset ramah untuk mengabarkan bahwa pakaian sedang diproses higienis.',
+                            tags: const ['{name}', '{nota}', '{toko}'],
+                          ),
+                          const SizedBox(height: 8),
+
+                          // Seksi 2: Struk & Nota Digital WA
+                          Container(
+                            padding: const EdgeInsets.all(16),
+                            margin: const EdgeInsets.only(bottom: 20, top: 8),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFF8FAFC),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: const Color(0xFFE2E8F0)),
+                            ),
+                            child: const Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Icon(Icons.receipt_long_rounded, size: 20, color: Color(0xFF4E80EE)),
+                                    SizedBox(width: 8),
+                                    Text(
+                                      'Format Struk & Nota Digital WhatsApp',
+                                      style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                                    ),
+                                  ],
+                                ),
+                                SizedBox(height: 4),
+                                Text(
+                                  'Atur kalimat pengantar dan penutup saat kasir mengirimkan nota transaksi digital WhatsApp ke nomor pelanggan.',
+                                  style: TextStyle(fontSize: 12, color: Color(0xFF64748B), height: 1.4),
+                                ),
+                              ],
+                            ),
+                          ),
+                          _templateField(
+                            label: '4. Teks Pengantar / Header Struk WA',
+                            controller: _notaHeaderController,
+                            defaultVal: defaultNotaHeader,
+                            previewMode: 'nota_digital',
+                            maxLines: 2,
+                            subtitle: 'Kalimat pembuka sebelum rincian item layanan dan daftar harga nota.',
+                            tags: const ['{name}', '{toko}', '{nota}'],
+                          ),
+                          _templateField(
+                            label: '5. Catatan Kaki / Footer Struk WA',
+                            controller: _notaFooterController,
+                            defaultVal: defaultNotaFooter,
+                            previewMode: 'nota_digital',
+                            maxLines: 3,
+                            subtitle: 'Informasi dan ucapan terima kasih di bagian bawah rincian nota.',
+                            tags: const ['{name}', '{toko}', '{nota}'],
+                          ),
+                          const SizedBox(height: 12),
+                        ],
+                      ),
+                    ),
+
+                    // TAB 3: Chatbot Auto-Reply
+                    SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Container(
+                            margin: const EdgeInsets.only(bottom: 20),
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                            decoration: BoxDecoration(
+                              color: _chatbotEnabled ? const Color(0xFFF8FAFC) : const Color(0xFFFFFBEB),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: _chatbotEnabled ? const Color(0xFFE2E8F0) : const Color(0xFFFDE68A),
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        'Aktifkan Chatbot Auto-Reply',
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 13.5,
+                                          color: _chatbotEnabled ? const Color(0xFF0F172A) : const Color(0xFF92400E),
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        _chatbotEnabled
+                                            ? 'Bot otomatis membalas chat masuk pelanggan dengan polling menu.'
+                                            : 'Chatbot dinonaktifkan (kasir dapat chat manual tanpa gangguan balasan bot).',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: _chatbotEnabled ? const Color(0xFF64748B) : const Color(0xFFB45309),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Switch(
+                                  value: _chatbotEnabled,
+                                  onChanged: _waMasterEnabled
+                                      ? (val) {
+                                          setState(() {
+                                            _chatbotEnabled = val;
+                                          });
+                                        }
+                                      : null,
+                                  activeColor: primaryColor,
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (_chatbotEnabled) ...[
+                            _templateField(
+                              label: 'Pesan Sambutan (Judul Welcome Poll):',
+                              controller: _chatbotWelcomeController,
+                              defaultVal: 'Halo! Selamat datang di ${_bizName.isNotEmpty ? _bizName : 'Smart Laundry'}. Ada yang bisa kami bantu?',
+                              previewMode: 'welcome_poll',
+                              subtitle: 'Salam pembuka atau pertanyaan polling yang pertama kali dikirim oleh bot.',
+                              tags: const ['{name}', '{toko}'],
+                            ),
+                            const SizedBox(height: 10),
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Expanded(
+                                  child: _cooldownField(
+                                    label: 'Jeda Sambutan:',
+                                    value: _chatbotWelcomeCooldown,
+                                    helperText: 'Jeda waktu sebelum bot mengirim kembali menu utama ke pelanggan yang sama.',
+                                    onChanged: (val) {
+                                      setState(() {
+                                        _chatbotWelcomeCooldown = val;
+                                      });
+                                    },
+                                  ),
+                                ),
+                                const SizedBox(width: 16),
+                                Expanded(
+                                  child: _cooldownField(
+                                    label: 'Jeda saat Chat Manual:',
+                                    value: _chatbotStaffCooldown,
+                                    helperText: 'Chatbot dinonaktifkan sementara ketika kasir membalas chat secara manual.',
+                                    onChanged: (val) {
+                                      setState(() {
+                                        _chatbotStaffCooldown = val;
+                                      });
+                                    },
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 24),
+                            _buildChatbotMenuEditor(),
+                            const SizedBox(height: 20),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+              ElevatedButton.icon(
+                onPressed: _saveTemplates,
+                icon: const Icon(Icons.save_rounded, size: 18, color: Colors.white),
+                label: const Text('Simpan Pengaturan WhatsApp', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: primaryColor,
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  shadowColor: Colors.transparent,
+                  padding: const EdgeInsets.symmetric(vertical: 18),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -978,11 +1196,19 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
                   scrollDirection: Axis.horizontal,
                   child: Row(
                     children: [
-                      _previewModeChip('cucian_masuk', 'Nota Masuk', Icons.receipt_long_rounded),
+                      _previewModeChip('cucian_masuk', 'Masuk Mesin', Icons.receipt_long_rounded),
                       const SizedBox(width: 6),
                       _previewModeChip('cucian_mulai', 'Mulai Cuci', Icons.local_laundry_service_rounded),
                       const SizedBox(width: 6),
                       _previewModeChip('cucian_selesai', 'Selesai Cuci', Icons.check_circle_outline_rounded),
+                      const SizedBox(width: 6),
+                      _previewModeChip('pelanggan_diambil', 'Siap Diambil', Icons.storefront_rounded),
+                      const SizedBox(width: 6),
+                      _previewModeChip('pelanggan_selesai', 'Cucian Selesai (Manual)', Icons.done_all_rounded),
+                      const SizedBox(width: 6),
+                      _previewModeChip('pelanggan_proses', 'Dalam Proses', Icons.hourglass_top_rounded),
+                      const SizedBox(width: 6),
+                      _previewModeChip('nota_digital', 'Struk Nota WA', Icons.receipt_rounded),
                       const SizedBox(width: 6),
                       _previewModeChip('welcome_poll', 'Poll Chatbot', Icons.poll_rounded),
                     ],
@@ -1139,6 +1365,8 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
                               // Dynamic Content based on _previewMode
                               if (_previewMode == 'welcome_poll')
                                 _buildChatbotPollCanvas()
+                              else if (_previewMode == 'nota_digital')
+                                _buildNotaDigitalCanvas()
                               else
                                 _buildTemplateMessageBubble(_getActiveTemplateText()),
                             ],
@@ -1257,34 +1485,82 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
       case 'cucian_masuk':
         return _cucianMasukController.text.isNotEmpty
             ? _cucianMasukController.text
-            : 'Halo Kak {name}, cucian anda dengan nomor {nota} telah kami terima di {toko}. Estimasi proses: {estimasi}. Terima kasih!';
+            : defaultCucianMasuk;
       case 'cucian_mulai':
         return _cucianMulaiController.text.isNotEmpty
             ? _cucianMulaiController.text
-            : 'Halo Kak {name}, cucian anda dengan nomor {nota} di {mesin} saat ini sudah mulai berjalan dan sedang diproses. Estimasi selesai {estimasi}.';
+            : defaultCucianMulai;
       case 'cucian_selesai':
         return _cucianSelesaiController.text.isNotEmpty
             ? _cucianSelesaiController.text
-            : 'Halo Kak {name}, cucian anda dengan nomor {nota} di {mesin} telah SELESAI dan wangi! Silakan diambil di {toko}. Total pembayaran: {total}.';
+            : defaultCucianSelesai;
+      case 'pelanggan_diambil':
+        return _pelangganDiambilController.text.isNotEmpty
+            ? _pelangganDiambilController.text
+            : defaultPelangganDiambil;
+      case 'pelanggan_selesai':
+        return _pelangganSelesaiController.text.isNotEmpty
+            ? _pelangganSelesaiController.text
+            : defaultPelangganSelesai;
+      case 'pelanggan_proses':
+        return _pelangganProsesController.text.isNotEmpty
+            ? _pelangganProsesController.text
+            : defaultPelangganProses;
       default:
         return '';
     }
   }
 
   String _replaceTags(String template) {
+    final store = _bizName.isNotEmpty ? _bizName : 'Smart Laundry';
     return template
         .replaceAll('{name}', 'Budi Santoso')
         .replaceAll('{nama}', 'Budi Santoso')
         .replaceAll('{no_hp}', '0812-3456-7890')
         .replaceAll('{phone}', '0812-3456-7890')
-        .replaceAll('{nota}', '#NOTA-8821')
-        .replaceAll('{order_id}', '#NOTA-8821')
+        .replaceAll('{nota}', ' (Nota #1042)')
+        .replaceAll('{order_id}', '#1042')
         .replaceAll('{mesin}', 'Washer #02 (Cepat)')
         .replaceAll('{estimasi}', '45 Menit')
+        .replaceAll('{jam_selesai}', '15:30')
         .replaceAll('{layanan}', 'Cuci Kiloan Reguler (4 Kg)')
-        .replaceAll('{total}', 'Rp 28.000')
+        .replaceAll('{total}', 'Rp 38.000')
         .replaceAll('{status}', 'Selesai & Bersih')
-        .replaceAll('{toko}', _bizName.isNotEmpty ? _bizName : 'Smart Laundry');
+        .replaceAll('{toko}', store)
+        .replaceAll('{laundry}', store)
+        .replaceAll('{store_name}', store)
+        .replaceAll('{nama_laundry}', store);
+  }
+
+  Widget _buildNotaDigitalCanvas() {
+    final header = _replaceTags(
+      _notaHeaderController.text.isNotEmpty ? _notaHeaderController.text : defaultNotaHeader,
+    );
+    final footer = _replaceTags(
+      _notaFooterController.text.isNotEmpty ? _notaFooterController.text : defaultNotaFooter,
+    );
+    final store = _bizName.isNotEmpty ? _bizName : 'Smart Laundry';
+
+    final buffer = StringBuffer();
+    buffer.writeln("=========================");
+    buffer.writeln("   *$store*");
+    buffer.writeln("=========================");
+    buffer.writeln("$header\n");
+    buffer.writeln("*Nota #1042* - _(18/09/2026)_");
+    buffer.writeln("---------------------------------");
+    buffer.writeln("*DETAIL LAYANAN:*");
+    buffer.writeln("- *Cuci Kiloan Reguler* -> 4 x Rp 7.000 = *Rp 28.000*");
+    buffer.writeln("  _Catatan: Wangi Lavender, Pisah Putih_");
+    buffer.writeln("- *Pengering Ekstra* -> *Rp 10.000*");
+    buffer.writeln("---------------------------------");
+    buffer.writeln("*TOTAL TAGIHAN:* *Rp 38.000*");
+    buffer.writeln("*STATUS PEMBAYARAN:* *LUNAS*");
+    buffer.writeln("---------------------------------");
+    buffer.writeln("*Kupon Cuci:* *3 / 10 Kupon (7 lagi Gratis)*");
+    buffer.writeln("---------------------------------");
+    buffer.writeln(footer);
+
+    return _buildTemplateMessageBubble(buffer.toString());
   }
 
   Widget _buildTemplateMessageBubble(String templateText) {
@@ -1657,41 +1933,193 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
   Widget _templateField({
     required String label,
     required TextEditingController controller,
-    required String hint,
+    required String defaultVal,
+    required String previewMode,
+    List<String> tags = const ['{name}', '{mesin}', '{estimasi}', '{toko}'],
+    String? subtitle,
+    int maxLines = 4,
   }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          label,
-          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF475569)),
-        ),
-        const SizedBox(height: 8),
-        TextField(
-          controller: controller,
-          maxLines: 4,
-          style: const TextStyle(fontSize: 13.5, color: Color(0xFF0F172A)),
-          decoration: InputDecoration(
-            hintText: hint,
-            hintStyle: const TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
-            filled: true,
-            fillColor: const Color(0xFFF8FAFC),
-            contentPadding: const EdgeInsets.all(16),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(12),
-              borderSide: const BorderSide(color: Color(0xFFE2E8F0)),
-            ),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(12),
-              borderSide: const BorderSide(color: Color(0xFFE2E8F0)),
-            ),
-            focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(12),
-              borderSide: const BorderSide(color: Color(0xFF4E80EE), width: 2),
+    return Container(
+      margin: const EdgeInsets.only(bottom: 20),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+        boxShadow: [
+          BoxShadow(color: Colors.black.withOpacity(0.02), blurRadius: 6, offset: const Offset(0, 2)),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  label,
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: Color(0xFF0F172A)),
+                ),
+              ),
+              InkWell(
+                onTap: () {
+                  setState(() {
+                    _previewMode = previewMode;
+                    _simulatedPollSelectedIndex = null;
+                  });
+                },
+                borderRadius: BorderRadius.circular(6),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: _previewMode == previewMode ? const Color(0xFFECFDF5) : const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: _previewMode == previewMode ? const Color(0xFFA7F3D0) : const Color(0xFFCBD5E1),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.visibility_rounded, size: 13, color: _previewMode == previewMode ? const Color(0xFF059669) : const Color(0xFF64748B)),
+                      const SizedBox(width: 4),
+                      Text(
+                        'Lihat di Kanvas',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.bold,
+                          color: _previewMode == previewMode ? const Color(0xFF059669) : const Color(0xFF475569),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Tooltip(
+                message: 'Kembalikan ke teks template bawaan (default)',
+                child: InkWell(
+                  onTap: () {
+                    setState(() {
+                      controller.text = defaultVal;
+                      _previewMode = previewMode;
+                    });
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Template telah dikembalikan ke teks bawaan pabrik.'),
+                        duration: Duration(seconds: 1),
+                        backgroundColor: Color(0xFF4E80EE),
+                      ),
+                    );
+                  },
+                  borderRadius: BorderRadius.circular(6),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFFFBEB),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: const Color(0xFFFDE68A)),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.restore_rounded, size: 13, color: Color(0xFFD97706)),
+                        SizedBox(width: 4),
+                        Text(
+                          'Reset Default',
+                          style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Color(0xFFB45309)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (subtitle != null) ...[
+            const SizedBox(height: 4),
+            Text(subtitle, style: const TextStyle(fontSize: 11.5, color: Color(0xFF64748B))),
+          ],
+          const SizedBox(height: 10),
+          // Tag Helper Chips
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: tags.map((t) {
+              return InkWell(
+                onTap: () {
+                  final text = controller.text;
+                  final sel = controller.selection;
+                  if (sel.isValid && sel.start >= 0 && sel.end >= 0) {
+                    final newText = text.replaceRange(sel.start, sel.end, t);
+                    controller.value = TextEditingValue(
+                      text: newText,
+                      selection: TextSelection.collapsed(offset: sel.start + t.length),
+                    );
+                  } else {
+                    controller.text = text + t;
+                    controller.selection = TextSelection.collapsed(offset: controller.text.length);
+                  }
+                  setState(() {
+                    _previewMode = previewMode;
+                  });
+                },
+                borderRadius: BorderRadius.circular(6),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.add_circle_outline_rounded, size: 11, color: Color(0xFF4E80EE)),
+                      const SizedBox(width: 4),
+                      Text(
+                        t,
+                        style: const TextStyle(fontSize: 10.5, fontFamily: 'monospace', fontWeight: FontWeight.bold, color: Color(0xFF334155)),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: controller,
+            maxLines: maxLines,
+            onTap: () {
+              if (_previewMode != previewMode) {
+                setState(() {
+                  _previewMode = previewMode;
+                  _simulatedPollSelectedIndex = null;
+                });
+              }
+            },
+            style: const TextStyle(fontSize: 13, color: Color(0xFF0F172A), height: 1.45),
+            decoration: InputDecoration(
+              filled: true,
+              fillColor: const Color(0xFFF8FAFC),
+              contentPadding: const EdgeInsets.all(14),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: const BorderSide(color: Color(0xFFE2E8F0)),
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: const BorderSide(color: Color(0xFFE2E8F0)),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: const BorderSide(color: Color(0xFF4E80EE), width: 1.5),
+              ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 

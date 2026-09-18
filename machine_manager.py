@@ -52,8 +52,9 @@ def has_pending_items_in_orders(phone, name):
         # Normalize phone
         normalized_phone = wa_bridge._normalize_phone(phone) if phone else None
         
-        # Get all orders that are not completed, not bypassed, and not cancelled
-        cursor.execute("SELECT id, customer_phone, customer_name FROM orders WHERE LOWER(status) NOT IN ('completed', 'bypass clear', 'cancelled')")
+        # Get active orders within the last 48 hours that are not completed, not bypassed, and not cancelled
+        cutoff = (datetime.now() - timedelta(hours=48)).isoformat()
+        cursor.execute("SELECT id, customer_phone, customer_name FROM orders WHERE LOWER(status) NOT IN ('completed', 'bypass clear', 'cancelled') AND order_date >= ?", (cutoff,))
         orders = cursor.fetchall()
         
         matching_order_ids = []

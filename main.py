@@ -350,6 +350,10 @@ def api_config():
         }
     ]
     
+    merged_templates = dict(wa_bridge.WA_TEMPLATES)
+    if isinstance(config.get("wa_templates"), dict):
+        merged_templates.update(config.get("wa_templates"))
+
     return jsonify({
         "biz_name": current_biz_name,
         "biz_address": current_biz_address,
@@ -361,7 +365,7 @@ def api_config():
         "wa_service_url": config.get("wa_service_url", "http://localhost:3000"),
         "wa_master_enabled": config.get("wa_master_enabled", True),
         "wa_machine_notifications_enabled": config.get("wa_machine_notifications_enabled", True),
-        "wa_templates": config.get("wa_templates", wa_bridge.WA_TEMPLATES),
+        "wa_templates": merged_templates,
         "washer_duration_minutes": config.get("washer_duration_minutes", 40),
         "dryer_duration_minutes": config.get("dryer_duration_minutes", 45),
         "dryer_always_on": config.get("dryer_always_on", False),

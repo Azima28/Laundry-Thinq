@@ -17,9 +17,14 @@ STORE_NAME = "Smart Laundry"
 
 # WA message templates (default)
 WA_TEMPLATES = {
-    "cucian_masuk": "Halo Kak {name}, cucian anda sudah masuk ke mesin cuci.",
+    "cucian_masuk": "Halo Kak {name}, cucian Anda sudah masuk ke antrian/mesin cuci di {toko}.",
     "cucian_mulai": "Halo Kak {name}, cucianmu di {mesin} sudah mulai diproses ya. Estimasi selesai sekitar {estimasi} (± jam {jam_selesai}). Kami akan kirim pesan lagi kalau sudah selesai!",
-    "cucian_selesai": "Halo Kak {name}, cucianmu sudah selesai! Silakan diambil ya. Terima kasih!",
+    "cucian_selesai": "Halo Kak {name}, cucianmu di {mesin} sudah selesai! Silakan diambil di {toko} ya. Terima kasih!",
+    "pelanggan_diambil": "Halo Kak {name},\n\nLaundry Anda{nota} sudah rapi, bersih, dan wangi! Silakan diambil di outlet {toko} pada jam operasional kami ya Kak.\n\nTerima kasih!",
+    "pelanggan_selesai": "Halo Kak {name},\n\nPemberitahuan dari {toko}:\nCucian Anda{nota} telah *SELESAI* dan siap untuk diambil / diantarkan.\n\nTerima kasih telah mencuci di {toko}!",
+    "pelanggan_proses": "Halo Kak {name},\n\nPesanan Laundry Anda{nota} saat ini sedang kami proses dengan cermat dan higienis. Kami akan mengabari kembali saat cucian selesai.\n\nSalam hangat, {toko}.",
+    "nota_digital_header": "Halo Kak *{name}*, berikut adalah rincian pesanan cuci Kakak di {toko}:",
+    "nota_digital_footer": "*INFORMASI:* Kakak akan menerima pesan WhatsApp otomatis ketika proses pencucian dimulai dan setelah selesai/siap diambil.\n=========================\nTerima kasih telah mempercayakan pakaian Kakak kepada kami.",
 }
 
 # Lock for thread safety

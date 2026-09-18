@@ -491,9 +491,36 @@ class _CustomerScreenState extends State<CustomerScreen> {
     final bizName = prefs.getString('biz_name')?.trim();
     final displayBizName = (bizName != null && bizName.isNotEmpty) ? bizName : 'Smart Laundry';
 
-    final templateSelesai = "Halo Kak ${customer.name},\n\nPemberitahuan dari $displayBizName:\nCucian Anda$orderNote telah *SELESAI* dan siap untuk diambil / diantarkan.\n\nTerima kasih telah mencuci di $displayBizName!";
-    final templateDiambil = "Halo Kak ${customer.name},\n\nLaundry Anda$orderNote sudah rapi, bersih, dan wangi! Silakan diambil di outlet $displayBizName pada jam operasional kami ya Kak.\n\nTerima kasih!";
-    final templateProses = "Halo Kak ${customer.name},\n\nPesanan Laundry Anda$orderNote saat ini sedang kami proses dengan cermat dan higienis. Kami akan mengabari kembali saat cucian selesai.\n\nSalam hangat, $displayBizName.";
+    String formatCustomerTemplate(String raw) {
+      return raw
+          .replaceAll('{name}', customer.name)
+          .replaceAll('{nama}', customer.name)
+          .replaceAll('{nota}', orderNote)
+          .replaceAll('{order_id}', latestOrder != null ? '#${latestOrder.id}' : '')
+          .replaceAll('{toko}', displayBizName)
+          .replaceAll('{laundry}', displayBizName)
+          .replaceAll('{store_name}', displayBizName);
+    }
+
+    final rawSelesai = prefs.getString('wa_pelanggan_selesai_template');
+    final rawDiambil = prefs.getString('wa_pelanggan_diambil_template');
+    final rawProses = prefs.getString('wa_pelanggan_proses_template');
+
+    final templateSelesai = formatCustomerTemplate(
+      (rawSelesai != null && rawSelesai.trim().isNotEmpty)
+          ? rawSelesai
+          : "Halo Kak {name},\n\nPemberitahuan dari {toko}:\nCucian Anda{nota} telah *SELESAI* dan siap untuk diambil / diantarkan.\n\nTerima kasih telah mencuci di {toko}!",
+    );
+    final templateDiambil = formatCustomerTemplate(
+      (rawDiambil != null && rawDiambil.trim().isNotEmpty)
+          ? rawDiambil
+          : "Halo Kak {name},\n\nLaundry Anda{nota} sudah rapi, bersih, dan wangi! Silakan diambil di outlet {toko} pada jam operasional kami ya Kak.\n\nTerima kasih!",
+    );
+    final templateProses = formatCustomerTemplate(
+      (rawProses != null && rawProses.trim().isNotEmpty)
+          ? rawProses
+          : "Halo Kak {name},\n\nPesanan Laundry Anda{nota} saat ini sedang kami proses dengan cermat dan higienis. Kami akan mengabari kembali saat cucian selesai.\n\nSalam hangat, {toko}.",
+    );
 
     final msgController = TextEditingController(text: defaultTemplate ?? templateSelesai);
     String selectedPreset = defaultTemplate != null ? 'Kustom' : 'Selesai';

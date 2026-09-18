@@ -1916,9 +1916,10 @@ class _CuciContentState extends State<CuciContent> {
     if (customerName.isNotEmpty && customerName != '-' && customerName != 'null') {
       try {
         final db = await _db.database;
+        final cutoff = DateTime.now().subtract(const Duration(hours: 48)).toIso8601String();
         final activeOrders = await db.rawQuery(
-          'SELECT id FROM orders WHERE customer_name = ? AND LOWER(status) != "completed"',
-          [customerName],
+          'SELECT id FROM orders WHERE customer_name = ? AND LOWER(status) NOT IN ("completed", "bypass clear", "cancelled") AND order_date >= ?',
+          [customerName, cutoff],
         );
 
         for (final o in activeOrders) {

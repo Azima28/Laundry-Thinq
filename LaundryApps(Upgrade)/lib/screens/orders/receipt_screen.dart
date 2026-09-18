@@ -176,11 +176,37 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
         statusBayar = 'BELUM LUNAS (Telah Dibayar DP: ${formatRp(widget.paidAmount)})';
       }
 
+      final prefs = await SharedPreferences.getInstance();
+      final rawHeader = prefs.getString('wa_nota_digital_header_template');
+      final rawFooter = prefs.getString('wa_nota_digital_footer_template');
+
+      final headerMsg = (rawHeader != null && rawHeader.trim().isNotEmpty)
+          ? rawHeader
+              .replaceAll('{name}', name)
+              .replaceAll('{nama}', name)
+              .replaceAll('{nota}', '#$orderId')
+              .replaceAll('{order_id}', '#$orderId')
+              .replaceAll('{toko}', _bizName)
+              .replaceAll('{laundry}', _bizName)
+              .replaceAll('{store_name}', _bizName)
+          : "Halo Kak *$name*, berikut adalah rincian pesanan cuci Kakak:\n";
+
+      final footerMsg = (rawFooter != null && rawFooter.trim().isNotEmpty)
+          ? rawFooter
+              .replaceAll('{name}', name)
+              .replaceAll('{nama}', name)
+              .replaceAll('{nota}', '#$orderId')
+              .replaceAll('{order_id}', '#$orderId')
+              .replaceAll('{toko}', _bizName)
+              .replaceAll('{laundry}', _bizName)
+              .replaceAll('{store_name}', _bizName)
+          : "*INFORMASI:* Kakak akan menerima pesan WhatsApp otomatis ketika proses pencucian dimulai dan setelah selesai/siap diambil.\n=========================\nTerima kasih telah mempercayakan pakaian Kakak kepada kami.";
+
       final buffer = StringBuffer();
       buffer.writeln("=========================");
       buffer.writeln("   *$_bizName*");
       buffer.writeln("=========================");
-      buffer.writeln("Halo Kak *$name*, berikut adalah rincian pesanan cuci Kakak:\n");
+      buffer.writeln(headerMsg);
       buffer.writeln("*Nota #$orderId* - _($dateStr)_");
       buffer.writeln("---------------------------------");
       buffer.writeln("*DETAIL LAYANAN:*");
@@ -207,9 +233,7 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
         buffer.writeln("*Kupon Cuci:* *$_customerKuponStr*");
       }
       buffer.writeln("---------------------------------");
-      buffer.writeln("*INFORMASI:* Kakak akan menerima pesan WhatsApp otomatis ketika proses pencucian dimulai dan setelah selesai/siap diambil.");
-      buffer.writeln("=========================");
-      buffer.writeln("Terima kasih telah mempercayakan pakaian Kakak kepada kami.");
+      buffer.writeln(footerMsg);
 
       final res = await MachineStatusService.instance.sendCustomWa(
         phone: phone,
