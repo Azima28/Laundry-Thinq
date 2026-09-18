@@ -462,7 +462,8 @@ def api_machine_start():
         customer_name=data.get('customer_name'),
         customer_phone=data.get('customer_phone'),
         source=data.get('source', 'customer'),
-        duration_seconds=duration_minutes * 60
+        duration_seconds=duration_minutes * 60,
+        order_id=data.get('order_id')
     )
     return jsonify({"message": res}), code
 

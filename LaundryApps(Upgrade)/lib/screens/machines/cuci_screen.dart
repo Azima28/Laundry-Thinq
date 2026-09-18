@@ -2922,6 +2922,7 @@ class _CuciContentState extends State<CuciContent> {
       entityId: machine.name,
       customerName: name.isNotEmpty ? name : 'Pelanggan',
       customerPhone: phone.isNotEmpty ? phone : null,
+      orderId: order?.id,
       durationMinutes: 5,
     ).then((res) {
       if (res['success'] != true) {

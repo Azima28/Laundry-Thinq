@@ -468,6 +468,7 @@ class DatabaseHelper {
       final columns = {
         'qris_created_at': 'TEXT',
         'qris_status': 'TEXT DEFAULT "pending"',
+        'wa_completion_sent': 'INTEGER DEFAULT 0',
       };
 
       for (var entry in columns.entries) {

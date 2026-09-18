@@ -2953,6 +2953,7 @@ class _PengeringContentState extends State<PengeringContent> {
       entityId: machine.name,
       customerName: name.isNotEmpty ? name : 'Pelanggan',
       customerPhone: phone.isNotEmpty ? phone : null,
+      orderId: order?.id,
       durationMinutes: 0, // 0 tells backend to use admin configured dryer duration (e.g. 45 min or Always ON)
     ).then((res) {
       if (res['success'] != true) {

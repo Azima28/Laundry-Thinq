@@ -271,7 +271,8 @@ def init_db():
         'wash_sequence INTEGER DEFAULT 0',
         'stamps_used INTEGER DEFAULT 0',
         'qris_created_at TEXT',
-        'qris_status TEXT DEFAULT "pending"'
+        'qris_status TEXT DEFAULT "pending"',
+        'wa_completion_sent INTEGER DEFAULT 0'
     ]
     for col in order_loyalty_cols:
         try:
@@ -816,18 +817,20 @@ def increment_wa_outbox_retry(outbox_id):
         print(f"[DB] Error incrementing WA outbox retry: {e}")
 
 # ----------------------
-# WHATSAPP SENT LOG (Deduplication)
+# WHATSAPP SENT LOG & ORDER COMPLETION TRACKING (Deduplication)
 # ----------------------
 
 def log_wa_sent(machine, event_type, phone):
     """Log a successfully sent WA message for deduplication."""
     try:
+        import wa_bridge
+        norm_phone = wa_bridge._normalize_phone(phone) if phone else phone
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute('''
             INSERT INTO wa_sent_log (machine, event_type, phone, sent_at)
             VALUES (?, ?, ?, ?)
-        ''', (machine, event_type, encrypt_val(phone), datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        ''', (machine, event_type, encrypt_val(norm_phone), datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
         conn.commit()
         conn.close()
     except Exception as e:
@@ -839,13 +842,15 @@ def has_wa_been_sent(machine, event_type, phone, cooldown_seconds=300):
     Returns True if a matching message was sent within cooldown_seconds.
     """
     try:
+        import wa_bridge
+        norm_phone = wa_bridge._normalize_phone(phone) if phone else phone
         conn = get_db_connection()
         cursor = conn.cursor()
         cutoff = (datetime.datetime.now() - datetime.timedelta(seconds=cooldown_seconds)).strftime("%Y-%m-%d %H:%M:%S")
         cursor.execute('''
             SELECT COUNT(*) FROM wa_sent_log
             WHERE machine = ? AND event_type = ? AND phone = ? AND sent_at > ?
-        ''', (machine, event_type, encrypt_val(phone), cutoff))
+        ''', (machine, event_type, encrypt_val(norm_phone), cutoff))
         count = cursor.fetchone()[0]
         conn.close()
         return count > 0
@@ -875,6 +880,38 @@ def has_phone_received_event_recently(phone, event_type, cooldown_seconds=3600):
     except Exception as e:
         print(f"[DB] Error checking recent phone WA: {e}")
         return False
+
+
+def mark_order_wa_completion_sent(order_id):
+    """Mark an order/nota as having sent completion WA (cukup sekali dalam 1 nota)."""
+    if not order_id:
+        return
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("UPDATE orders SET wa_completion_sent = 1 WHERE id = ?", (int(order_id),))
+        conn.commit()
+        conn.close()
+        print(f"[DB] Marked order {order_id} as wa_completion_sent = 1")
+    except Exception as e:
+        print(f"[DB] Error marking order wa_completion_sent: {e}")
+
+
+def is_order_wa_completion_sent(order_id):
+    """Check if an order/nota has already sent completion WA (cukup sekali dalam 1 nota)."""
+    if not order_id:
+        return False
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT wa_completion_sent FROM orders WHERE id = ?", (int(order_id),))
+        row = cursor.fetchone()
+        conn.close()
+        if row and row[0] == 1:
+            return True
+    except Exception as e:
+        print(f"[DB] Error checking is_order_wa_completion_sent: {e}")
+    return False
 
 def get_all_machines():
     """Ambil semua daftar mesin dari tabel machines, diurutkan berdasarkan sort_order"""
