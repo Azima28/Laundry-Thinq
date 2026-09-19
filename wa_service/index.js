@@ -57,7 +57,7 @@ try {
 }
 
 function hasSavedSession() {
-    return fs.existsSync(FLAG_PATH);
+    return fs.existsSync(FLAG_PATH) || fs.existsSync(path.join(AUTH_DATA_PATH, 'session'));
 }
 
 function markAuthenticated(auth) {
@@ -362,7 +362,14 @@ function hideWhatsAppWindow() {
     const ns = 'HideApp_' + Date.now();
     const script = `
         Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);' -Name 'WinApi' -Namespace '${ns}' -PassThru | Out-Null
-        $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { ($_.Id -eq ${pid} -or $_.MainWindowTitle -like "*WhatsApp*") -and $_.MainWindowHandle -ne 0 }
+        $targetPids = @(${pid})
+        if (${pid} -ne 0) {
+            try {
+                $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = ${pid}" -ErrorAction SilentlyContinue
+                if ($children) { foreach ($c in $children) { $targetPids += $c.ProcessId } }
+            } catch {}
+        }
+        $procs = Get-Process chrome, msedge -ErrorAction SilentlyContinue | Where-Object { ($targetPids -contains $_.Id -or $_.MainWindowTitle -like "*WhatsApp*") -and $_.MainWindowHandle -ne 0 }
         foreach ($p in $procs) {
             [${ns}.WinApi]::ShowWindow($p.MainWindowHandle, 0)
         }
@@ -379,7 +386,14 @@ function showWhatsAppWindow() {
     const ns = 'ShowApp_' + Date.now();
     const script = `
         Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);' -Name 'WinApi' -Namespace '${ns}' -PassThru | Out-Null
-        $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { ($_.Id -eq ${pid} -or $_.MainWindowTitle -like "*WhatsApp*") -and $_.MainWindowHandle -ne 0 }
+        $targetPids = @(${pid})
+        if (${pid} -ne 0) {
+            try {
+                $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = ${pid}" -ErrorAction SilentlyContinue
+                if ($children) { foreach ($c in $children) { $targetPids += $c.ProcessId } }
+            } catch {}
+        }
+        $procs = Get-Process chrome, msedge -ErrorAction SilentlyContinue | Where-Object { ($targetPids -contains $_.Id -or $_.MainWindowTitle -like "*WhatsApp*") -and $_.MainWindowHandle -ne 0 }
         foreach ($p in $procs) {
             [${ns}.WinApi]::ShowWindow($p.MainWindowHandle, 9)
             [${ns}.WinApi]::ShowWindow($p.MainWindowHandle, 5)
@@ -435,7 +449,12 @@ function bindClientEvents(c) {
     c.on('disconnected', onDisconnected);
 }
 
-async function initializeClient() {
+let shouldShowWindowOnReady = false;
+
+async function initializeClient(options = {}) {
+    if (options.showWindow !== undefined) {
+        shouldShowWindowOnReady = Boolean(options.showWindow);
+    }
     if (isInitializing || isDestroying) {
         console.log(`[WA] Skip initialization (isInitializing=${isInitializing}, isDestroying=${isDestroying})`);
         return;
@@ -449,7 +468,7 @@ async function initializeClient() {
 
     isInitializing = true;
     currentQR = null;
-    console.log('[WA] Initializing WhatsApp client...');
+    console.log(`[WA] Initializing WhatsApp client (showWindow=${shouldShowWindowOnReady})...`);
 
     // Destroy dead client if exists
     if (client) {
@@ -472,22 +491,23 @@ async function initializeClient() {
                 isInitializing = false;
                 clientInfo = null;
                 currentQR = null;
-                markAuthenticated(false);
-                // Auto-reconnect in background after 3 seconds
+                // DO NOT call markAuthenticated(false) on disconnect!
+                // The session credentials in AUTH_DATA_PATH remain valid.
+                // Auto-reconnect in background after 1.5 seconds so messages keep working!
                 setTimeout(() => {
                     if (!isReady && !isInitializing && hasSavedSession()) {
-                        console.log('[WA] Auto-reconnecting WhatsApp client in background after browser disconnect...');
-                        initializeClient();
+                        console.log('[WA] Auto-reconnecting WhatsApp client in background after browser close...');
+                        initializeClient({ showWindow: false });
                     }
-                }, 3000);
+                }, 1500);
             });
         }
 
         if (client.pupPage) {
-            // Expose onNodeWindowCloseRequested so beforeunload can trigger hide
+            // Expose onNodeWindowCloseRequested so page close button can trigger hide
             try {
                 await client.pupPage.exposeFunction('onNodeWindowCloseRequested', () => {
-                    console.log('[WA GUI] Window close button (X) clicked. Hiding window to background...');
+                    console.log('[WA GUI] Close / hide button clicked. Hiding window to background...');
                     hideWhatsAppWindow();
                 });
             } catch (_) {}
@@ -502,7 +522,7 @@ async function initializeClient() {
                 }
             });
 
-            // Evaluate beforeunload interceptor in the page
+            // Evaluate beforeunload interceptor & inject floating hide bar
             await client.pupPage.evaluateOnNewDocument(() => {
                 window.addEventListener('beforeunload', (e) => {
                     try {
@@ -514,7 +534,40 @@ async function initializeClient() {
                     e.returnValue = '';
                     return '';
                 });
+
+                window.addEventListener('DOMContentLoaded', () => {
+                    const injectHideBar = () => {
+                        if (document.getElementById('smart-laundry-hide-bar') || !document.body) return;
+                        const bar = document.createElement('div');
+                        bar.id = 'smart-laundry-hide-bar';
+                        bar.style.cssText = 'position:fixed;top:0;left:0;right:0;height:38px;background:linear-gradient(90deg,#0f766e,#0d9488);color:white;display:flex;align-items:center;justify-content:space-between;padding:0 16px;font-family:Segoe UI,Helvetica,Arial,sans-serif;font-size:13px;font-weight:500;z-index:9999999;box-shadow:0 2px 8px rgba(0,0,0,0.25);';
+                        bar.innerHTML = '<div style="display:flex;align-items:center;gap:8px;"><span style="font-size:16px;">🧺</span><span><b>Smart Laundry</b> — <span style="opacity:0.9;">Layanan WhatsApp Aktif</span></span></div><button id="smart-laundry-hide-btn" style="background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.4);color:white;padding:4px 14px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;transition:background 0.2s;"><span>✕</span> Tutup / Sembunyikan Jendela</button>';
+                        document.body.prepend(bar);
+                        document.body.style.paddingTop = '38px';
+
+                        const btn = document.getElementById('smart-laundry-hide-btn');
+                        if (btn) {
+                            btn.onmouseover = () => { btn.style.background = 'rgba(239,68,68,0.85)'; };
+                            btn.onmouseout = () => { btn.style.background = 'rgba(255,255,255,0.2)'; };
+                            btn.addEventListener('click', (e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (window.onNodeWindowCloseRequested) {
+                                    window.onNodeWindowCloseRequested();
+                                }
+                            });
+                        }
+                    };
+
+                    setInterval(injectHideBar, 2000);
+                    injectHideBar();
+                });
             });
+
+            // If initialized in background, hide window as soon as page loads
+            if (!shouldShowWindowOnReady) {
+                setTimeout(hideWhatsAppWindow, 1000);
+            }
 
             // Console logging
             client.pupPage.on('console', msg => {
@@ -552,6 +605,12 @@ async function onClientReady() {
     console.log('  ✅ WHATSAPP CONNECTED!');
     console.log(`  📱 Nomor: ${phoneNumber}`);
     console.log('========================================\n');
+
+    if (shouldShowWindowOnReady) {
+        showWhatsAppWindow();
+    } else {
+        hideWhatsAppWindow();
+    }
 
     if (client && client.pupPage) {
         await applyIdbPatch(client.pupPage);
@@ -1326,16 +1385,18 @@ function onDisconnected(reason) {
     isInitializing = false;
     clientInfo = null;
     currentQR = null;
-    markAuthenticated(false);
+    if (reason === 'LOGOUT') {
+        markAuthenticated(false);
+    }
 
-    // Auto-reconnect after 3 seconds if settings menu is open or was previously ready
+    // Auto-reconnect in background after 2 seconds so service stays alive
     setTimeout(() => {
         const now = Date.now();
-        if (now - lastRequestTime < 30000 || hasSavedSession()) {
-            console.log('[WA] Attempting to reconnect...');
-            initializeClient();
+        if (now - lastRequestTime < 60000 || hasSavedSession()) {
+            console.log('[WA] Attempting to reconnect WhatsApp client in background...');
+            initializeClient({ showWindow: false });
         }
-    }, 3000);
+    }, 2000);
 }
 
 // --- API Endpoints ---
@@ -1351,9 +1412,10 @@ app.get('/open-gui', (req, res) => {
     // Execute bringToFront or initializeClient asynchronously in background
     (async () => {
         try {
+            shouldShowWindowOnReady = true;
             if (!client || !client.pupBrowser || !client.pupBrowser.isConnected()) {
-                console.log('[WA GUI] Browser not running or disconnected. Initializing fresh WhatsApp client...');
-                await initializeClient();
+                console.log('[WA GUI] Browser not running or disconnected. Initializing fresh WhatsApp client with window...');
+                await initializeClient({ showWindow: true });
                 return;
             }
 
@@ -1361,7 +1423,7 @@ app.get('/open-gui', (req, res) => {
             showWhatsAppWindow();
         } catch (e) {
             console.error('[WA GUI] Error opening GUI:', e.message);
-            initializeClient();
+            initializeClient({ showWindow: true });
         }
     })();
 });
@@ -1372,8 +1434,8 @@ app.get('/open-gui', (req, res) => {
  */
 app.get('/status', (req, res) => {
     lastRequestTime = Date.now();
-    if (!isReady && !isInitializing && currentQR === null && !isDestroying) {
-        initializeClient();
+    if (!isReady && !isInitializing && currentQR === null && !isDestroying && hasSavedSession()) {
+        initializeClient({ showWindow: false });
     }
     const phoneNumber = clientInfo?.wid?.user || null;
     res.json({
@@ -1462,10 +1524,10 @@ app.post('/send', async (req, res) => {
         });
     }
 
-    // If client is currently initializing, wait up to 8 seconds for it to become ready
+    // If client is currently initializing, wait up to 15 seconds for it to become ready
     if (!isReady && isInitializing) {
         console.log('[WA] Client is currently initializing, waiting for ready state before sending...');
-        for (let i = 0; i < 16; i++) {
+        for (let i = 0; i < 30; i++) {
             await new Promise(r => setTimeout(r, 500));
             if (isReady) break;
         }
@@ -1474,8 +1536,15 @@ app.post('/send', async (req, res) => {
     if (!isReady) {
         if (!isInitializing && hasSavedSession()) {
             console.log('[WA] Send requested but client not ready. Auto-initializing in background...');
-            initializeClient();
+            initializeClient({ showWindow: false });
+            for (let i = 0; i < 30; i++) {
+                await new Promise(r => setTimeout(r, 500));
+                if (isReady) break;
+            }
         }
+    }
+
+    if (!isReady) {
         return res.status(503).json({
             success: false,
             error: 'WhatsApp belum siap atau sedang menghubungkan ulang. Pesan akan dicoba ulang otomatis.'

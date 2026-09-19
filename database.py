@@ -290,7 +290,8 @@ def init_db():
         'is_running INTEGER DEFAULT 0',
         'run_state TEXT DEFAULT "Idle"',
         'wa_start_sent INTEGER DEFAULT 0',
-        'wa_completion_sent INTEGER DEFAULT 0'
+        'wa_completion_sent INTEGER DEFAULT 0',
+        'order_id INTEGER'
     ]
     for col in timer_columns:
         try:
@@ -573,7 +574,7 @@ def get_machine_log_stats(machine=None, date=None):
 def save_active_timer(entity_id, end_time, source='customer', duration_minutes=5,
                       customer_name=None, customer_phone=None, last_remain_seconds=None,
                       is_running=0, run_state="Idle", wa_start_sent=0, wa_completion_sent=0,
-                      started_at=None):
+                      started_at=None, order_id=None):
     """Save an active timer to database with full state checkpointing for persistence across restarts.
 
     Args:
@@ -589,6 +590,7 @@ def save_active_timer(entity_id, end_time, source='customer', duration_minutes=5
         wa_start_sent: 1 if start WA was sent
         wa_completion_sent: 1 if completion WA was sent
         started_at: Custom start timestamp or current datetime
+        order_id: Associated order ID (for last machine WA tracking)
     """
     try:
         now_dt = datetime.datetime.now()
@@ -607,17 +609,18 @@ def save_active_timer(entity_id, end_time, source='customer', duration_minutes=5
             INSERT OR REPLACE INTO active_timers (
                 entity_id, end_time, started_at, last_saved_time, last_remain_seconds,
                 source, duration_minutes, customer_name, customer_phone,
-                is_running, run_state, wa_start_sent, wa_completion_sent
+                is_running, run_state, wa_start_sent, wa_completion_sent, order_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             entity_id, end_time_str, started_at_str, last_saved_time_str, int(last_remain_seconds),
             source, duration_minutes, encrypt_val(customer_name), encrypt_val(customer_phone),
-            1 if is_running else 0, run_state, 1 if wa_start_sent else 0, 1 if wa_completion_sent else 0
+            1 if is_running else 0, run_state, 1 if wa_start_sent else 0, 1 if wa_completion_sent else 0,
+            int(order_id) if order_id else None
         ))
         conn.commit()
         conn.close()
-        print(f"[DB] Active timer saved: {entity_id} -> {last_saved_time_str} (ends: {end_time_str}, remain: {last_remain_seconds}s, state: {run_state}, running: {is_running}, cust: {customer_name})")
+        print(f"[DB] Active timer saved: {entity_id} -> {last_saved_time_str} (ends: {end_time_str}, remain: {last_remain_seconds}s, state: {run_state}, running: {is_running}, cust: {customer_name}, order: {order_id})")
     except Exception as e:
         print(f"[DB] Error saving active timer: {e}")
 

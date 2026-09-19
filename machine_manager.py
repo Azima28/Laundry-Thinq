@@ -530,11 +530,11 @@ def on_thinq_state_change(entity_id, new_run_state, remain_time_str, is_complete
 
         # Cycle ended triggers:
         # 1. ThinQ reports is_completed = True
-        # 2. Machine is actively running and remain_minutes <= 3 (early completion notice)
+        # 2. Machine is actively running and remain_minutes <= 3 (early completion notice, including 0 min)
         # 3. Machine was running and now turned off (new_run_state in Idle, Ready, Completed, -)
         cycle_ended = (
             is_completed or
-            (is_running and new_run_state.lower() != "pause" and remain_minutes <= 3 and remain_minutes > 0) or
+            (is_running and new_run_state.lower() != "pause" and remain_minutes <= 3) or
             (was_running and new_run_state in ("Idle", "Ready", "Completed", "-") and not is_running)
         )
 
@@ -831,7 +831,10 @@ def resume_active_timers():
 
         # Restore customer info (always, even if timer expired, since machine is not released!)
         if customer_name:
-            set_customer_info(entity_id, customer_name, customer_phone)
+            saved_order_id = timer.get('order_id')
+            if not saved_order_id:
+                saved_order_id = get_active_order_for_customer(customer_phone, customer_name)
+            set_customer_info(entity_id, customer_name, customer_phone, order_id=saved_order_id)
 
         # Determine if WA completion or start has been sent previously
         if not wa_completion_sent and customer_phone:
@@ -1050,7 +1053,8 @@ def start_machine_monitoring(entity_id, customer_name=None, customer_phone=None,
         is_running=1 if is_running_now else 0,
         run_state=run_state_init,
         wa_start_sent=1 if is_running_now else 0,
-        wa_completion_sent=0
+        wa_completion_sent=0,
+        order_id=order_id
     )
 
     m = duration_seconds // 60
