@@ -798,6 +798,46 @@ class DatabaseHelper {
     }
   }
 
+  static String normalizePhone(String? p) {
+    if (p == null) return '';
+    String clean = p.replaceAll(RegExp(r'[\s\-\+\(\)]'), '');
+    if (clean.startsWith('0')) {
+      clean = '62${clean.substring(1)}';
+    } else if (!clean.startsWith('62') && clean.isNotEmpty) {
+      clean = '62$clean';
+    }
+    return clean;
+  }
+
+  static Map<String, dynamic>? findCustomerInList(List<Map<String, dynamic>> customers, {String? name, String? phone}) {
+    final cleanName = name?.trim().toLowerCase() ?? '';
+    final cleanPhone = normalizePhone(phone);
+
+    // 1. Prioritize normalized phone match (most unique identifier)
+    if (cleanPhone.isNotEmpty) {
+      for (var row in customers) {
+        final rawPhone = row['phone']?.toString() ?? '';
+        final decPhone = normalizePhone(DbEncryptionHelper.decrypt(rawPhone));
+        if (decPhone.isNotEmpty && decPhone == cleanPhone) {
+          return row;
+        }
+      }
+    }
+
+    // 2. Case-insensitive, trimmed name match
+    if (cleanName.isNotEmpty && cleanName != 'pelanggan' && cleanName != '-') {
+      for (var row in customers) {
+        final rawName = row['name']?.toString() ?? '';
+        final decName = DbEncryptionHelper.decrypt(rawName).trim().toLowerCase();
+        if (decName == cleanName) {
+          return row;
+        }
+      }
+    }
+
+    return null;
+  }
+
   // Order-related methods
   Future<int> insertOrder(Order order) async {
     final db = await database;
@@ -874,25 +914,10 @@ class DatabaseHelper {
       final customerPhoneClean = order.customerPhone?.trim();
 
       if (customerNameClean.isNotEmpty) {
-        List<Map<String, dynamic>> existingCust = [];
-        if (customerPhoneClean != null && customerPhoneClean.isNotEmpty) {
-          existingCust = await txn.query(
-            'customers',
-            where: 'phone = ?',
-            whereArgs: [DbEncryptionHelper.encrypt(customerPhoneClean)],
-          );
-        }
+        final allExisting = await txn.query('customers');
+        final custMap = findCustomerInList(allExisting, name: customerNameClean, phone: customerPhoneClean);
 
-        if (existingCust.isEmpty) {
-          existingCust = await txn.query(
-            'customers',
-            where: 'name = ?',
-            whereArgs: [DbEncryptionHelper.encrypt(customerNameClean)],
-          );
-        }
-
-        if (existingCust.isNotEmpty) {
-          final custMap = existingCust.first;
+        if (custMap != null) {
           final custId = custMap['id'] as int;
 
           int activeStamps = (custMap['wash_count_active'] as num?)?.toInt() ?? 0;
@@ -920,17 +945,23 @@ class DatabaseHelper {
           lifetimeIron += ironQty;
           lifetimeSpent += order.totalAmount;
 
+          final Map<String, dynamic> updateData = {
+            'wash_count_active': activeStamps,
+            'wash_count_lifetime': lifetimeWash,
+            'rewards_claimed_count': rewardsClaimed,
+            'dry_count_lifetime': lifetimeDry,
+            'store_item_count_lifetime': lifetimeStore,
+            'iron_count_lifetime': lifetimeIron,
+            'total_spent_lifetime': lifetimeSpent,
+          };
+          final existingPhone = DbEncryptionHelper.decrypt(custMap['phone']?.toString() ?? '');
+          if (existingPhone.isEmpty && customerPhoneClean != null && customerPhoneClean.isNotEmpty) {
+            updateData['phone'] = DbEncryptionHelper.encrypt(customerPhoneClean);
+          }
+
           await txn.update(
             'customers',
-            {
-              'wash_count_active': activeStamps,
-              'wash_count_lifetime': lifetimeWash,
-              'rewards_claimed_count': rewardsClaimed,
-              'dry_count_lifetime': lifetimeDry,
-              'store_item_count_lifetime': lifetimeStore,
-              'iron_count_lifetime': lifetimeIron,
-              'total_spent_lifetime': lifetimeSpent,
-            },
+            updateData,
             where: 'id = ?',
             whereArgs: [custId],
           );
@@ -945,7 +976,7 @@ class DatabaseHelper {
 
           await txn.insert('customers', {
             'name': DbEncryptionHelper.encrypt(customerNameClean),
-            'phone': customerPhoneClean != null ? DbEncryptionHelper.encrypt(customerPhoneClean) : '',
+            'phone': customerPhoneClean != null && customerPhoneClean.isNotEmpty ? DbEncryptionHelper.encrypt(customerPhoneClean) : '',
             'address': null,
             'created_at': DateTime.now().toIso8601String(),
             'wash_count_active': activeStamps,
@@ -1680,7 +1711,121 @@ class DatabaseHelper {
   // --- Customer Methods ---
   Future<int> insertCustomer(Map<String, dynamic> customer) async {
     final db = await database;
-    return await db.insert('customers', customer);
+    final id = await db.insert('customers', customer);
+    // After inserting, auto-reconcile with historical orders if customer already had past orders
+    try {
+      final name = DbEncryptionHelper.decrypt(customer['name']?.toString() ?? '');
+      final phone = DbEncryptionHelper.decrypt(customer['phone']?.toString() ?? '');
+      if (name.isNotEmpty || phone.isNotEmpty) {
+        await getCustomerFullStats(customerId: id, name: name, phone: phone);
+      }
+    } catch (_) {}
+    return id;
+  }
+
+  /// Reconciles loyalty stamps for all customers against actual order history in SQLite.
+  /// Self-heals any desynchronized records where order history has more stamps than customer record.
+  Future<void> reconcileAllCustomersLoyalty() async {
+    try {
+      final db = await database;
+      final customers = await db.query('customers');
+      if (customers.isEmpty) return;
+
+      final allOrders = await getAllOrders();
+      if (allOrders.isEmpty) return;
+
+      final prefs = await SharedPreferences.getInstance();
+      final int loyaltyThreshold = prefs.getInt('loyalty_wash_threshold') ?? 5;
+
+      for (var cust in customers) {
+        final custId = cust['id'] as int;
+        final rawName = cust['name']?.toString() ?? '';
+        final rawPhone = cust['phone']?.toString() ?? '';
+        final cleanName = DbEncryptionHelper.decrypt(rawName).trim().toLowerCase();
+        final cleanPhone = normalizePhone(DbEncryptionHelper.decrypt(rawPhone));
+
+        if (cleanName.isEmpty && cleanPhone.isEmpty) continue;
+
+        final matchedOrders = allOrders.where((o) {
+          final isPhoneMatch = cleanPhone.isNotEmpty &&
+              o.customerPhone != null &&
+              normalizePhone(o.customerPhone) == cleanPhone;
+          final isNameMatch = cleanName.isNotEmpty &&
+              cleanName != 'pelanggan' &&
+              cleanName != '-' &&
+              o.customerName.trim().toLowerCase() == cleanName;
+          return isPhoneMatch || isNameMatch;
+        }).toList();
+
+        if (matchedOrders.isEmpty) continue;
+
+        int orderWash = 0;
+        int orderDry = 0;
+        int orderIron = 0;
+        int orderStore = 0;
+        int orderSpent = 0;
+        int orderClaimed = 0;
+        int totalStampsUsedInOrders = 0;
+
+        for (var o in matchedOrders) {
+          orderSpent += o.totalAmount;
+          if (o.loyaltyClaimed) {
+            orderClaimed += 1;
+            totalStampsUsedInOrders += (o.stampsUsed > 0 ? o.stampsUsed : loyaltyThreshold);
+          }
+          for (var it in o.items) {
+            final n = it.itemName.toLowerCase();
+            final m = (it.machineType ?? '').toLowerCase();
+            final bool isPaket = m == 'paket_cuci_kering';
+            final bool isIron = m == 'gosok' || m == 'iron' || n.contains('gosok') || n.contains('setrika') || n.contains('iron') || n.contains('lipat');
+            final bool isDry = m == 'pengering' || n.contains('kering saja') || n.contains('pengering') || n.contains('dry');
+            final bool isWash = (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) && !n.contains('kering saja') && !isIron && !isPaket;
+
+            if (isPaket) {
+              if (it.earnLoyalty && it.price > 0) {
+                orderWash += it.quantity;
+              }
+              orderDry += it.quantity;
+            } else if (isWash) {
+              if (it.earnLoyalty && it.price > 0) {
+                orderWash += it.quantity;
+              }
+            } else if (isDry) {
+              orderDry += it.quantity;
+            } else if (isIron) {
+              orderIron += it.quantity;
+            } else {
+              orderStore += it.quantity;
+            }
+          }
+        }
+
+        final int calculatedActive = (orderWash - totalStampsUsedInOrders).clamp(0, 999999);
+        final int currentActive = (cust['wash_count_active'] as num?)?.toInt() ?? 0;
+        final int currentLifetime = (cust['wash_count_lifetime'] as num?)?.toInt() ?? 0;
+
+        if (calculatedActive > currentActive || orderWash > currentLifetime) {
+          await db.update(
+            'customers',
+            {
+              'wash_count_active': calculatedActive > currentActive ? calculatedActive : currentActive,
+              'wash_count_lifetime': orderWash > currentLifetime ? orderWash : currentLifetime,
+              'rewards_claimed_count': orderClaimed > ((cust['rewards_claimed_count'] as num?)?.toInt() ?? 0)
+                  ? orderClaimed
+                  : cust['rewards_claimed_count'],
+              'dry_count_lifetime': orderDry,
+              'store_item_count_lifetime': orderStore,
+              'iron_count_lifetime': orderIron,
+              'total_spent_lifetime': orderSpent,
+            },
+            where: 'id = ?',
+            whereArgs: [custId],
+          );
+        }
+      }
+    } catch (e) {
+      print('[LoyaltyReconcile] Error reconciling customer loyalty: $e');
+    }
   }
 
   Future<List<Map<String, dynamic>>> getAllCustomers() async {
@@ -1922,13 +2067,11 @@ class DatabaseHelper {
       final res = await db.query('customers', where: 'id = ?', whereArgs: [customerId]);
       if (res.isNotEmpty) cust = res.first;
     }
-    if (cust == null && phone != null && phone.trim().isNotEmpty) {
-      final res = await db.query('customers', where: 'phone = ?', whereArgs: [DbEncryptionHelper.encrypt(phone.trim())]);
-      if (res.isNotEmpty) cust = res.first;
-    }
-    if (cust == null && name != null && name.trim().isNotEmpty) {
-      final res = await db.query('customers', where: 'name = ?', whereArgs: [DbEncryptionHelper.encrypt(name.trim())]);
-      if (res.isNotEmpty) cust = res.first;
+
+    // If not found by customerId, search robustly using normalized phone and case-insensitive name
+    if (cust == null && ((phone != null && phone.trim().isNotEmpty) || (name != null && name.trim().isNotEmpty))) {
+      final allCust = await db.query('customers');
+      cust = findCustomerInList(allCust, name: name, phone: phone);
     }
 
     int activeStamps = (cust?['wash_count_active'] as num?)?.toInt() ?? 0;
@@ -1939,17 +2082,34 @@ class DatabaseHelper {
     int lifetimeIron = (cust?['iron_count_lifetime'] as num?)?.toInt() ?? 0;
     int lifetimeSpent = (cust?['total_spent_lifetime'] as num?)?.toInt() ?? 0;
 
-    // Also calculate from actual historical orders for backfilling accuracy
-    final customerCleanName = name?.trim() ?? (cust != null ? DbEncryptionHelper.decrypt(cust['name']) : '');
-    final customerCleanPhone = phone?.trim() ?? (cust != null ? DbEncryptionHelper.decrypt(cust['phone']) : '');
+    // Also calculate from actual historical orders for backfilling accuracy and 100% data consistency
+    final customerCleanName = name?.trim().isNotEmpty == true
+        ? name!.trim()
+        : (cust != null ? DbEncryptionHelper.decrypt(cust['name']).trim() : '');
+    final customerCleanPhone = phone?.trim().isNotEmpty == true
+        ? phone!.trim()
+        : (cust != null ? DbEncryptionHelper.decrypt(cust['phone']).trim() : '');
+
+    // Load SharedPreferences for loyalty settings
+    final prefs = await SharedPreferences.getInstance();
+    final bool loyaltyEnabled = prefs.getBool('loyalty_program_enabled') ?? true;
+    final int loyaltyThreshold = prefs.getInt('loyalty_wash_threshold') ?? 5;
 
     if (customerCleanName.isNotEmpty || customerCleanPhone.isNotEmpty) {
       try {
         final allOrders = await getAllOrders();
+        final normCleanPhone = normalizePhone(customerCleanPhone);
+        final lowerCleanName = customerCleanName.toLowerCase();
+
         final matchedOrders = allOrders.where((o) {
-          final isNameMatch = customerCleanName.isNotEmpty && o.customerName.trim().toLowerCase() == customerCleanName.toLowerCase();
-          final isPhoneMatch = customerCleanPhone.isNotEmpty && o.customerPhone != null && o.customerPhone!.trim() == customerCleanPhone;
-          return isNameMatch || isPhoneMatch;
+          final isPhoneMatch = normCleanPhone.isNotEmpty &&
+              o.customerPhone != null &&
+              normalizePhone(o.customerPhone) == normCleanPhone;
+          final isNameMatch = lowerCleanName.isNotEmpty &&
+              lowerCleanName != 'pelanggan' &&
+              lowerCleanName != '-' &&
+              o.customerName.trim().toLowerCase() == lowerCleanName;
+          return isPhoneMatch || isNameMatch;
         }).toList();
 
         int orderWash = 0;
@@ -1958,11 +2118,13 @@ class DatabaseHelper {
         int orderStore = 0;
         int orderSpent = 0;
         int orderClaimed = 0;
+        int totalStampsUsedInOrders = 0;
 
         for (var o in matchedOrders) {
           orderSpent += o.totalAmount;
           if (o.loyaltyClaimed) {
             orderClaimed += 1;
+            totalStampsUsedInOrders += (o.stampsUsed > 0 ? o.stampsUsed : loyaltyThreshold);
           }
           for (var it in o.items) {
             final n = it.itemName.toLowerCase();
@@ -1998,17 +2160,49 @@ class DatabaseHelper {
         if (orderSpent > lifetimeSpent) lifetimeSpent = orderSpent;
         if (orderClaimed > rewardsClaimed) rewardsClaimed = orderClaimed;
 
-        // Only backfill active stamps from past orders if customer record does not exist in DB yet
-        if (cust == null && activeStamps == 0 && lifetimeWash > 0 && rewardsClaimed == 0) {
-          activeStamps = lifetimeWash;
+        // Correct formula: calculate active stamps from paid washes minus redeemed stamps
+        final int calculatedOrderActiveStamps = (orderWash - totalStampsUsedInOrders).clamp(0, 999999);
+
+        // If historical orders prove the customer has more active stamps than what is currently stored in customer table,
+        // or if customer table had 0 (e.g. freshly registered customer or desynced row):
+        if (calculatedOrderActiveStamps > activeStamps || (activeStamps == 0 && calculatedOrderActiveStamps > 0)) {
+          activeStamps = calculatedOrderActiveStamps;
+        }
+
+        // Automatic self-healing sync in SQLite customer table
+        if (cust != null) {
+          final int dbActive = (cust['wash_count_active'] as num?)?.toInt() ?? 0;
+          final int dbLifetime = (cust['wash_count_lifetime'] as num?)?.toInt() ?? 0;
+          if (activeStamps != dbActive || lifetimeWash != dbLifetime) {
+            await db.update('customers', {
+              'wash_count_active': activeStamps,
+              'wash_count_lifetime': lifetimeWash,
+              'rewards_claimed_count': rewardsClaimed,
+              'dry_count_lifetime': lifetimeDry,
+              'store_item_count_lifetime': lifetimeStore,
+              'iron_count_lifetime': lifetimeIron,
+              'total_spent_lifetime': lifetimeSpent,
+            }, where: 'id = ?', whereArgs: [cust['id']]);
+          }
+        } else if (customerCleanName.isNotEmpty && customerCleanName.toLowerCase() != 'pelanggan' && customerCleanName != '-') {
+          // If customer has orders but no customer profile row yet in customers table, auto-create one
+          final newCustId = await db.insert('customers', {
+            'name': DbEncryptionHelper.encrypt(customerCleanName),
+            'phone': customerCleanPhone.isNotEmpty ? DbEncryptionHelper.encrypt(customerCleanPhone) : '',
+            'address': null,
+            'created_at': DateTime.now().toIso8601String(),
+            'wash_count_active': activeStamps,
+            'wash_count_lifetime': lifetimeWash,
+            'rewards_claimed_count': rewardsClaimed,
+            'dry_count_lifetime': lifetimeDry,
+            'store_item_count_lifetime': lifetimeStore,
+            'iron_count_lifetime': lifetimeIron,
+            'total_spent_lifetime': lifetimeSpent,
+          });
+          cust = {'id': newCustId};
         }
       } catch (_) {}
     }
-
-    // Load SharedPreferences for loyalty settings
-    final prefs = await SharedPreferences.getInstance();
-    final bool loyaltyEnabled = prefs.getBool('loyalty_program_enabled') ?? true;
-    final int loyaltyThreshold = prefs.getInt('loyalty_wash_threshold') ?? 5;
 
     return {
       'customer_id': cust?['id'],

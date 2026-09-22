@@ -70,6 +70,7 @@ class _CustomerScreenState extends State<CustomerScreen> {
   Future<void> _loadCustomers() async {
     if (!mounted) return;
     setState(() => _isLoading = true);
+    await _db.reconcileAllCustomersLoyalty();
     final data = await _db.getAllCustomers();
     final dupes = await _db.getDuplicateCustomerNames();
     if (mounted) {

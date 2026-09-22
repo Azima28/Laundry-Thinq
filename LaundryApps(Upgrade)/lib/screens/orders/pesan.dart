@@ -228,6 +228,9 @@ class _PesanPageState extends State<PesanPage> {
   }
 
   Future<void> _loadCustomers() async {
+    try {
+      await _databaseHelper.reconcileAllCustomersLoyalty();
+    } catch (_) {}
     final data = await _databaseHelper.getAllCustomers();
     if (mounted) {
       setState(() {
