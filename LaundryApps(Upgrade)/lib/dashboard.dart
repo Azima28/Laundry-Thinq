@@ -18,6 +18,7 @@ import 'services/machine_status_service.dart';
 import 'database/models/database_helper.dart';
 import 'utils/style_constants.dart';
 import 'utils/currency_format.dart';
+import 'utils/revenue_lock_manager.dart';
 
 class DashboardPage extends StatefulWidget {
   final UserModel? user;
@@ -45,6 +46,8 @@ class _DashboardPageState extends State<DashboardPage> {
   void initState() {
     super.initState();
     _currentUser = widget.user;
+    RevenueLockManager.instance.checkIsAdmin(user: widget.user);
+    RevenueLockManager.instance.isUnlockedNotifier.addListener(_onRevenueLockChanged);
     _statusService.updates.addListener(_onStatusUpdate);
     _loadDailyMetrics();
   }
@@ -56,6 +59,7 @@ class _DashboardPageState extends State<DashboardPage> {
       final args = ModalRoute.of(context)?.settings.arguments;
       if (args is UserModel) {
         _currentUser = args;
+        RevenueLockManager.instance.checkIsAdmin(user: args);
         _loadDailyMetrics();
       }
     }
@@ -66,14 +70,20 @@ class _DashboardPageState extends State<DashboardPage> {
     super.didUpdateWidget(oldWidget);
     if (widget.user != null && widget.user != oldWidget.user) {
       _currentUser = widget.user;
+      RevenueLockManager.instance.checkIsAdmin(user: widget.user);
       _loadDailyMetrics();
     }
   }
 
   @override
   void dispose() {
+    RevenueLockManager.instance.isUnlockedNotifier.removeListener(_onRevenueLockChanged);
     _statusService.updates.removeListener(_onStatusUpdate);
     super.dispose();
+  }
+
+  void _onRevenueLockChanged() {
+    if (mounted) setState(() {});
   }
 
   void _onStatusUpdate() {
@@ -178,7 +188,10 @@ class _DashboardPageState extends State<DashboardPage> {
     if (confirmed == true && mounted) {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('user_id');
-      Navigator.of(context).pushNamedAndRemoveUntil('/', (route) => false);
+      RevenueLockManager.instance.reset();
+      if (mounted) {
+        Navigator.of(context).pushNamedAndRemoveUntil('/', (route) => false);
+      }
     }
   }
 
@@ -1102,6 +1115,7 @@ class _DashboardPageState extends State<DashboardPage> {
   Widget _buildKpiRibbonRow() {
     final user = _currentUser ?? widget.user;
     final bool isAdmin = user?.role.toLowerCase() == 'admin';
+    final bool canSeeRevenue = RevenueLockManager.instance.isRevenueVisible(user);
 
     return Row(
       children: [
@@ -1117,9 +1131,15 @@ class _DashboardPageState extends State<DashboardPage> {
         Expanded(
           child: _buildKpiCard(
             title: isAdmin ? 'KAS MASUK (GLOBAL)' : 'KAS MASUK (SAYA)',
-            value: formatRp(_todayRevenue),
-            icon: Icons.payments_rounded,
+            value: canSeeRevenue ? formatRp(_todayRevenue) : 'Rp •••••• 🔒',
+            icon: canSeeRevenue ? Icons.payments_rounded : Icons.lock_outline_rounded,
             color: StyleConstants.successColor,
+            onTap: !isAdmin ? () => RevenueLockManager.instance.promptUnlock(context, user: user) : null,
+            tooltip: !isAdmin
+                ? (canSeeRevenue
+                    ? 'Total kas terbuka. Klik jika ingin mengunci kembali.'
+                    : 'Terkunci untuk kasir. Klik untuk membuka dengan password admin.')
+                : null,
           ),
         ),
         const SizedBox(width: 12),
@@ -1149,8 +1169,10 @@ class _DashboardPageState extends State<DashboardPage> {
     required String value,
     required IconData icon,
     required Color color,
+    VoidCallback? onTap,
+    String? tooltip,
   }) {
-    return Container(
+    Widget card = Container(
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(14),
@@ -1210,11 +1232,41 @@ class _DashboardPageState extends State<DashboardPage> {
                   ],
                 ),
               ),
+              if (onTap != null)
+                Padding(
+                  padding: const EdgeInsets.only(left: 4),
+                  child: Icon(
+                    icon == Icons.lock_outline_rounded ? Icons.lock_rounded : Icons.lock_open_rounded,
+                    size: 14,
+                    color: StyleConstants.textMuted.withValues(alpha: 0.6),
+                  ),
+                ),
             ],
           ),
         ),
       ),
     );
+
+    if (onTap != null) {
+      card = Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(14),
+          child: card,
+        ),
+      );
+    }
+
+    if (tooltip != null && tooltip.isNotEmpty) {
+      card = Tooltip(
+        message: tooltip,
+        preferBelow: false,
+        child: card,
+      );
+    }
+
+    return card;
   }
 
   // POS Launcher Card

@@ -20,6 +20,7 @@ import '../../utils/pdf_export_helper.dart';
 import '../../utils/style_constants.dart';
 import '../../utils/globals.dart';
 import '../../utils/tub_note_helper.dart';
+import '../../utils/revenue_lock_manager.dart';
 
 class GlobalHistoryScreen extends StatefulWidget {
   final String initialCategoryTab; // 'buku_besar', 'order', 'cuci', 'pengering', 'gosok'
@@ -91,6 +92,8 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
   void initState() {
     super.initState();
     _mainCategory = widget.initialCategoryTab;
+    RevenueLockManager.instance.checkIsAdmin();
+    RevenueLockManager.instance.isUnlockedNotifier.addListener(_onRevenueLockChanged);
     _searchCtrl.addListener(() => setState(() {}));
     QrisPollingService.instance.updates.addListener(_onQrisUpdate);
     _loadAllData();
@@ -98,9 +101,14 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
 
   @override
   void dispose() {
+    RevenueLockManager.instance.isUnlockedNotifier.removeListener(_onRevenueLockChanged);
     _searchCtrl.dispose();
     QrisPollingService.instance.updates.removeListener(_onQrisUpdate);
     super.dispose();
+  }
+
+  void _onRevenueLockChanged() {
+    if (mounted) setState(() {});
   }
 
   void _onQrisUpdate() {
@@ -736,6 +744,13 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
   // EXPORT PDF MODAL DIALOG
   // ==========================================
   Future<void> _showExportPdfDialog() async {
+    final bool canSeeRevenue = RevenueLockManager.instance.isRevenueVisible();
+    if (!canSeeRevenue) {
+      final unlocked = await RevenueLockManager.instance.promptUnlock(context);
+      if (!unlocked) return;
+    }
+
+    if (!mounted) return;
     showDialog(
       context: context,
       builder: (context) {
@@ -2712,42 +2727,60 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
     required int totalPengeluaran,
     required int netProfit,
   }) {
+    final bool canSeeRevenue = RevenueLockManager.instance.isRevenueVisible();
+
     return Row(
       children: [
         Expanded(
           child: _buildFinancialKpiCard(
             title: 'TOTAL OMZET KOTOR',
-            value: formatRp(totalOmzet),
-            icon: Icons.storefront_rounded,
+            value: canSeeRevenue ? formatRp(totalOmzet) : 'Rp •••••• 🔒',
+            icon: canSeeRevenue ? Icons.storefront_rounded : Icons.lock_outline_rounded,
             color: StyleConstants.primaryColor,
+            onTap: () => RevenueLockManager.instance.promptUnlock(context),
+            tooltip: !canSeeRevenue
+                ? 'Terkunci untuk kasir. Klik untuk membuka dengan password admin.'
+                : (RevenueLockManager.instance.isUnlocked ? 'Total omzet terbuka. Klik jika ingin mengunci kembali.' : null),
           ),
         ),
         const SizedBox(width: 10),
         Expanded(
           child: _buildFinancialKpiCard(
             title: 'KAS MASUK (TUNAI/QRIS)',
-            value: formatRp(totalKasMasuk),
-            icon: Icons.arrow_downward_rounded,
+            value: canSeeRevenue ? formatRp(totalKasMasuk) : 'Rp •••••• 🔒',
+            icon: canSeeRevenue ? Icons.arrow_downward_rounded : Icons.lock_outline_rounded,
             color: StyleConstants.successColor,
+            onTap: () => RevenueLockManager.instance.promptUnlock(context),
+            tooltip: !canSeeRevenue
+                ? 'Terkunci untuk kasir. Klik untuk membuka dengan password admin.'
+                : (RevenueLockManager.instance.isUnlocked ? 'Total kas masuk terbuka. Klik jika ingin mengunci kembali.' : null),
           ),
         ),
         const SizedBox(width: 10),
         Expanded(
           child: _buildFinancialKpiCard(
             title: 'PENGELUARAN KAS',
-            value: formatRp(totalPengeluaran),
-            icon: Icons.arrow_upward_rounded,
+            value: canSeeRevenue ? formatRp(totalPengeluaran) : 'Rp •••••• 🔒',
+            icon: canSeeRevenue ? Icons.arrow_upward_rounded : Icons.lock_outline_rounded,
             color: StyleConstants.dangerColor,
+            onTap: () => RevenueLockManager.instance.promptUnlock(context),
+            tooltip: !canSeeRevenue
+                ? 'Terkunci untuk kasir. Klik untuk membuka dengan password admin.'
+                : (RevenueLockManager.instance.isUnlocked ? 'Total pengeluaran terbuka. Klik jika ingin mengunci kembali.' : null),
           ),
         ),
         const SizedBox(width: 10),
         Expanded(
           child: _buildFinancialKpiCard(
             title: 'LABA BERSIH HARIAN',
-            value: formatRp(netProfit),
-            icon: Icons.account_balance_rounded,
+            value: canSeeRevenue ? formatRp(netProfit) : 'Rp •••••• 🔒',
+            icon: canSeeRevenue ? Icons.account_balance_rounded : Icons.lock_outline_rounded,
             color: netProfit >= 0 ? StyleConstants.successColor : StyleConstants.dangerColor,
             isHighlight: true,
+            onTap: () => RevenueLockManager.instance.promptUnlock(context),
+            tooltip: !canSeeRevenue
+                ? 'Terkunci untuk kasir. Klik untuk membuka dengan password admin.'
+                : (RevenueLockManager.instance.isUnlocked ? 'Laba bersih terbuka. Klik jika ingin mengunci kembali.' : null),
           ),
         ),
       ],
@@ -2760,8 +2793,10 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
     required IconData icon,
     required Color color,
     bool isHighlight = false,
+    VoidCallback? onTap,
+    String? tooltip,
   }) {
-    return Container(
+    Widget card = Container(
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(12),
@@ -2824,6 +2859,27 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
         ),
       ),
     );
+
+    if (onTap != null) {
+      card = Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(12),
+          child: card,
+        ),
+      );
+    }
+
+    if (tooltip != null && tooltip.isNotEmpty) {
+      card = Tooltip(
+        message: tooltip,
+        preferBelow: false,
+        child: card,
+      );
+    }
+
+    return card;
   }
 
   Widget _vDivider() {
@@ -3012,14 +3068,28 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
                   style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12, color: StyleConstants.textMuted),
                 ),
                 const Spacer(),
-                Text(
-                  'Kas Masuk: ${formatRp(itemsIn)}',
-                  style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 12.5, color: StyleConstants.successColor),
+                InkWell(
+                  onTap: () => RevenueLockManager.instance.promptUnlock(context),
+                  borderRadius: BorderRadius.circular(4),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                    child: Text(
+                      'Kas Masuk: ${RevenueLockManager.instance.formatRevenue(itemsIn)}',
+                      style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 12.5, color: StyleConstants.successColor),
+                    ),
+                  ),
                 ),
                 const SizedBox(width: 20),
-                Text(
-                  'Kas Keluar: ${formatRp(itemsOut)}',
-                  style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 12.5, color: StyleConstants.dangerColor),
+                InkWell(
+                  onTap: () => RevenueLockManager.instance.promptUnlock(context),
+                  borderRadius: BorderRadius.circular(4),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                    child: Text(
+                      'Kas Keluar: ${RevenueLockManager.instance.formatRevenue(itemsOut)}',
+                      style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 12.5, color: StyleConstants.dangerColor),
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -3120,9 +3190,13 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
             Expanded(
               child: _buildFinancialKpiCard(
                 title: 'TOTAL PESANAN',
-                value: '${filtered.length} Nota (${formatRp(totalNilai)})',
+                value: RevenueLockManager.instance.formatOrderCountWithOmzet(filtered.length, totalNilai),
                 icon: icon,
                 color: accentColor,
+                onTap: () => RevenueLockManager.instance.promptUnlock(context),
+                tooltip: !RevenueLockManager.instance.isRevenueVisible()
+                    ? 'Terkunci untuk kasir. Klik untuk membuka dengan password admin.'
+                    : (RevenueLockManager.instance.isUnlocked ? 'Total pesanan terbuka. Klik jika ingin mengunci kembali.' : null),
               ),
             ),
             const SizedBox(width: 10),
@@ -4027,9 +4101,13 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
             Expanded(
               child: _buildFinancialKpiCard(
                 title: 'TOTAL PESANAN',
-                value: '${uniqueOrderIds.length} Nota (${formatRp(totalUniqueOmzet)})',
+                value: RevenueLockManager.instance.formatOrderCountWithOmzet(uniqueOrderIds.length, totalUniqueOmzet),
                 icon: icon,
                 color: accentColor,
+                onTap: () => RevenueLockManager.instance.promptUnlock(context),
+                tooltip: !RevenueLockManager.instance.isRevenueVisible()
+                    ? 'Terkunci untuk kasir. Klik untuk membuka dengan password admin.'
+                    : (RevenueLockManager.instance.isUnlocked ? 'Total pesanan terbuka. Klik jika ingin mengunci kembali.' : null),
               ),
             ),
             const SizedBox(width: 10),

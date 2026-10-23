@@ -15,6 +15,7 @@ import '../../utils/currency_format.dart';
 import '../../utils/contact_import_export_helper.dart';
 import '../orders/receipt_screen.dart';
 import '../../utils/tub_note_helper.dart';
+import '../../utils/revenue_lock_manager.dart';
 
 class CustomerScreen extends StatefulWidget {
   const CustomerScreen({super.key});
@@ -41,15 +42,22 @@ class _CustomerScreenState extends State<CustomerScreen> {
   @override
   void initState() {
     super.initState();
+    RevenueLockManager.instance.checkIsAdmin();
+    RevenueLockManager.instance.isUnlockedNotifier.addListener(_onRevenueLockChanged);
     _loadCustomers();
     _searchController.addListener(_filterCustomers);
   }
 
   @override
   void dispose() {
+    RevenueLockManager.instance.isUnlockedNotifier.removeListener(_onRevenueLockChanged);
     _searchController.removeListener(_filterCustomers);
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _onRevenueLockChanged() {
+    if (mounted) setState(() {});
   }
 
   String _formatPhoneNumber(String phone) {
@@ -2415,12 +2423,21 @@ class _CustomerScreenState extends State<CustomerScreen> {
                           const SizedBox(width: 10),
                           Expanded(
                             flex: 2,
-                            child: _buildCustomerStatTile(
-                              title: 'Total Belanja (Kas Masuk)',
-                              value: formatRp(spentLifetime),
-                              icon: Icons.account_balance_wallet_rounded,
-                              color: const Color(0xFF0F172A),
-                              isBold: true,
+                            child: Builder(
+                              builder: (tileCtx) {
+                                final bool canSeeRevenue = RevenueLockManager.instance.isRevenueVisible();
+                                return _buildCustomerStatTile(
+                                  title: 'Total Belanja (Kas Masuk)',
+                                  value: RevenueLockManager.instance.formatRevenue(spentLifetime),
+                                  icon: canSeeRevenue ? Icons.account_balance_wallet_rounded : Icons.lock_outline_rounded,
+                                  color: const Color(0xFF0F172A),
+                                  isBold: true,
+                                  onTap: () => RevenueLockManager.instance.promptUnlock(context),
+                                  tooltip: !canSeeRevenue
+                                      ? 'Terkunci untuk kasir. Klik untuk membuka dengan password admin.'
+                                      : (RevenueLockManager.instance.isUnlocked ? 'Total belanja terbuka. Klik jika ingin mengunci kembali.' : null),
+                                );
+                              },
                             ),
                           ),
                         ],
@@ -2623,8 +2640,10 @@ class _CustomerScreenState extends State<CustomerScreen> {
     required IconData icon,
     required Color color,
     bool isBold = false,
+    VoidCallback? onTap,
+    String? tooltip,
   }) {
-    return Container(
+    Widget tile = Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: const Color(0xFFF8FAFC),
@@ -2667,6 +2686,27 @@ class _CustomerScreenState extends State<CustomerScreen> {
         ],
       ),
     );
+
+    if (onTap != null) {
+      tile = Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(12),
+          child: tile,
+        ),
+      );
+    }
+
+    if (tooltip != null && tooltip.isNotEmpty) {
+      tile = Tooltip(
+        message: tooltip,
+        preferBelow: false,
+        child: tile,
+      );
+    }
+
+    return tile;
   }
 
   Widget _buildDetailRow({

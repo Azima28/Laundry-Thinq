@@ -4,6 +4,7 @@ import '../../transactions/order_repository.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../database/models/database_helper.dart';
 import '../../utils/currency_format.dart';
+import '../../utils/revenue_lock_manager.dart';
 
 class HistoryPage extends StatefulWidget {
   @override
@@ -29,6 +30,8 @@ class _HistoryPageState extends State<HistoryPage> {
   @override
   void initState() {
     super.initState();
+    RevenueLockManager.instance.checkIsAdmin();
+    RevenueLockManager.instance.isUnlockedNotifier.addListener(_onRevenueLockChanged);
     _databaseHelper = DatabaseHelper.instance;
     _loadOrders();
     _searchController.addListener(_filterOrders);
@@ -36,8 +39,13 @@ class _HistoryPageState extends State<HistoryPage> {
 
   @override
   void dispose() {
+    RevenueLockManager.instance.isUnlockedNotifier.removeListener(_onRevenueLockChanged);
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _onRevenueLockChanged() {
+    if (mounted) setState(() {});
   }
 
   Future<void> _loadOrders() async {
@@ -339,6 +347,8 @@ class _HistoryPageState extends State<HistoryPage> {
       unpaidTotal += (o.totalAmount - o.paidAmount);
     }
 
+    final bool canSeeRevenue = RevenueLockManager.instance.isRevenueVisible();
+
     return Scaffold(
       backgroundColor: backgroundColor,
       appBar: AppBar(
@@ -389,27 +399,33 @@ class _HistoryPageState extends State<HistoryPage> {
                   // Total Revenue Card (Grand total)
                   _buildStatTile(
                     label: 'Total Nilai Nota',
-                    value: formatRp(revenueTotal),
+                    value: RevenueLockManager.instance.formatRevenue(revenueTotal),
                     color: primaryColor,
-                    icon: Icons.receipt_long_rounded,
+                    icon: canSeeRevenue ? Icons.receipt_long_rounded : Icons.lock_outline_rounded,
+                    onTap: () => RevenueLockManager.instance.promptUnlock(context),
+                    tooltip: !canSeeRevenue ? 'Terkunci untuk kasir. Klik untuk membuka dengan password admin.' : null,
                   ),
                   const SizedBox(height: 10),
 
                   // Received Cash
                   _buildStatTile(
                     label: 'Uang Masuk (Kas)',
-                    value: formatRp(receivedTotal),
+                    value: RevenueLockManager.instance.formatRevenue(receivedTotal),
                     color: Colors.green,
-                    icon: Icons.account_balance_wallet_rounded,
+                    icon: canSeeRevenue ? Icons.account_balance_wallet_rounded : Icons.lock_outline_rounded,
+                    onTap: () => RevenueLockManager.instance.promptUnlock(context),
+                    tooltip: !canSeeRevenue ? 'Terkunci untuk kasir. Klik untuk membuka dengan password admin.' : null,
                   ),
                   const SizedBox(height: 10),
 
                   // Unpaid Piutang
                   _buildStatTile(
                     label: 'Total Piutang',
-                    value: formatRp(unpaidTotal),
+                    value: RevenueLockManager.instance.formatRevenue(unpaidTotal),
                     color: Colors.redAccent,
-                    icon: Icons.pending_actions_rounded,
+                    icon: canSeeRevenue ? Icons.pending_actions_rounded : Icons.lock_outline_rounded,
+                    onTap: () => RevenueLockManager.instance.promptUnlock(context),
+                    tooltip: !canSeeRevenue ? 'Terkunci untuk kasir. Klik untuk membuka dengan password admin.' : null,
                   ),
                   const SizedBox(height: 28),
                   const Divider(height: 1),
@@ -653,8 +669,10 @@ class _HistoryPageState extends State<HistoryPage> {
     required String value,
     required Color color,
     required IconData icon,
+    VoidCallback? onTap,
+    String? tooltip,
   }) {
-    return Container(
+    Widget tile = Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: color.withOpacity(0.04),
@@ -679,9 +697,36 @@ class _HistoryPageState extends State<HistoryPage> {
               ],
             ),
           ),
+          if (onTap != null)
+            Icon(
+              icon == Icons.lock_outline_rounded ? Icons.lock_rounded : Icons.lock_open_rounded,
+              size: 14,
+              color: Colors.grey[500],
+            ),
         ],
       ),
     );
+
+    if (onTap != null) {
+      tile = Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(12),
+          child: tile,
+        ),
+      );
+    }
+
+    if (tooltip != null && tooltip.isNotEmpty) {
+      tile = Tooltip(
+        message: tooltip,
+        preferBelow: false,
+        child: tile,
+      );
+    }
+
+    return tile;
   }
 
   Widget _buildFilterChips({

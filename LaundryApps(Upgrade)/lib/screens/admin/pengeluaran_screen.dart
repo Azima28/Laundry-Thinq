@@ -4,6 +4,7 @@ import '../../database/models/database_helper.dart';
 import '../../services/machine_status_service.dart';
 import '../../utils/currency_format.dart';
 import '../../utils/style_constants.dart';
+import '../../utils/revenue_lock_manager.dart';
 
 class PengeluaranScreen extends StatefulWidget {
   const PengeluaranScreen({Key? key}) : super(key: key);
@@ -30,14 +31,21 @@ class _PengeluaranScreenState extends State<PengeluaranScreen> {
   @override
   void initState() {
     super.initState();
+    RevenueLockManager.instance.checkIsAdmin();
+    RevenueLockManager.instance.isUnlockedNotifier.addListener(_onRevenueLockChanged);
     _loadExpenses();
   }
 
   @override
   void dispose() {
+    RevenueLockManager.instance.isUnlockedNotifier.removeListener(_onRevenueLockChanged);
     _nameController.dispose();
     _amountController.dispose();
     super.dispose();
+  }
+
+  void _onRevenueLockChanged() {
+    if (mounted) setState(() {});
   }
 
   Future<void> _loadExpenses() async {
@@ -242,41 +250,69 @@ class _PengeluaranScreenState extends State<PengeluaranScreen> {
                 const SizedBox(height: 20),
 
                 // Total Expense Card
-                Container(
-                  padding: const EdgeInsets.all(20),
-                  decoration: BoxDecoration(
-                    gradient: const LinearGradient(
-                      colors: [Color(0xFFEF4444), Color(0xFFF87171)],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    ),
-                    borderRadius: BorderRadius.circular(20),
-                    boxShadow: [
-                      BoxShadow(
-                        color: const Color(0xFFEF4444).withValues(alpha: 0.2),
-                        blurRadius: 16,
-                        offset: const Offset(0, 8),
-                      )
-                    ],
-                  ),
-                  child: Column(
-                    children: [
-                      const Text(
-                        'Total Pengeluaran',
-                        style: TextStyle(color: Color(0xCCFFFFFF), fontSize: 12, fontWeight: FontWeight.bold, letterSpacing: 0.5),
+                Builder(
+                  builder: (ctx) {
+                    final bool canSeeRevenue = RevenueLockManager.instance.isRevenueVisible();
+                    Widget expenseCard = Container(
+                      padding: const EdgeInsets.all(20),
+                      decoration: BoxDecoration(
+                        gradient: const LinearGradient(
+                          colors: [Color(0xFFEF4444), Color(0xFFF87171)],
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                        ),
+                        borderRadius: BorderRadius.circular(20),
+                        boxShadow: [
+                          BoxShadow(
+                            color: const Color(0xFFEF4444).withValues(alpha: 0.2),
+                            blurRadius: 16,
+                            offset: const Offset(0, 8),
+                          )
+                        ],
                       ),
-                      const SizedBox(height: 10),
-                      Text(
-                        _formatRp(_totalExpense),
-                        style: const TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.bold),
+                      child: Column(
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              const Text(
+                                'Total Pengeluaran',
+                                style: TextStyle(color: Color(0xCCFFFFFF), fontSize: 12, fontWeight: FontWeight.bold, letterSpacing: 0.5),
+                              ),
+                              if (!canSeeRevenue) ...[
+                                const SizedBox(width: 6),
+                                const Icon(Icons.lock_rounded, size: 14, color: Colors.white70),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            canSeeRevenue ? _formatRp(_totalExpense) : 'Rp •••••• 🔒',
+                            style: const TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.bold),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            dateStr,
+                            style: const TextStyle(color: Colors.white60, fontSize: 11, fontWeight: FontWeight.w500),
+                          ),
+                        ],
                       ),
-                      const SizedBox(height: 6),
-                      Text(
-                        dateStr,
-                        style: const TextStyle(color: Colors.white60, fontSize: 11, fontWeight: FontWeight.w500),
+                    );
+
+                    return Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        onTap: () => RevenueLockManager.instance.promptUnlock(context),
+                        borderRadius: BorderRadius.circular(20),
+                        child: Tooltip(
+                          message: !canSeeRevenue
+                              ? 'Terkunci untuk kasir. Klik untuk membuka dengan password admin.'
+                              : (RevenueLockManager.instance.isUnlocked ? 'Klik jika ingin mengunci kembali' : ''),
+                          child: expenseCard,
+                        ),
                       ),
-                    ],
-                  ),
+                    );
+                  },
                 ),
                 const SizedBox(height: 28),
                 const Divider(color: Color(0xFFF1F5F9)),
