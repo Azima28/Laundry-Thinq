@@ -84,7 +84,8 @@ def init_db():
             is_running INTEGER DEFAULT 0,
             run_state TEXT DEFAULT 'Idle',
             wa_start_sent INTEGER DEFAULT 0,
-            wa_completion_sent INTEGER DEFAULT 0
+            wa_completion_sent INTEGER DEFAULT 0,
+            order_id INTEGER
         )
     ''')
     # WhatsApp outbox table (offline queue for pending messages)

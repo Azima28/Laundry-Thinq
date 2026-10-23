@@ -806,6 +806,8 @@ class DatabaseHelper {
     } else if (!clean.startsWith('62') && clean.isNotEmpty) {
       clean = '62$clean';
     }
+    // Reject dummy/short numbers (e.g. '0', '62', '+62', '-'). Valid Indonesian numbers have >= 9 digits
+    if (clean.length < 9 || clean == '62') return '';
     return clean;
   }
 
@@ -817,18 +819,24 @@ class DatabaseHelper {
     if (cleanPhone.isNotEmpty) {
       for (var row in customers) {
         final rawPhone = row['phone']?.toString() ?? '';
-        final decPhone = normalizePhone(DbEncryptionHelper.decrypt(rawPhone));
+        final decPhone = normalizePhone(rawPhone.isNotEmpty ? DbEncryptionHelper.decrypt(rawPhone) : '');
         if (decPhone.isNotEmpty && decPhone == cleanPhone) {
           return row;
         }
       }
     }
 
-    // 2. Case-insensitive, trimmed name match
+    // 2. Case-insensitive, trimmed name match (safe against phone collision)
     if (cleanName.isNotEmpty && cleanName != 'pelanggan' && cleanName != '-') {
       for (var row in customers) {
+        final rawPhone = row['phone']?.toString() ?? '';
+        final decPhone = normalizePhone(rawPhone.isNotEmpty ? DbEncryptionHelper.decrypt(rawPhone) : '');
+        // If both have phones and they don't match, this is a different person with the same name!
+        if (cleanPhone.isNotEmpty && decPhone.isNotEmpty && cleanPhone != decPhone) {
+          continue;
+        }
         final rawName = row['name']?.toString() ?? '';
-        final decName = DbEncryptionHelper.decrypt(rawName).trim().toLowerCase();
+        final decName = rawName.isNotEmpty ? DbEncryptionHelper.decrypt(rawName).trim().toLowerCase() : '';
         if (decName == cleanName) {
           return row;
         }
@@ -912,8 +920,10 @@ class DatabaseHelper {
       // 3. Atomically update or insert customer loyalty statistics
       final customerNameClean = order.customerName.trim();
       final customerPhoneClean = order.customerPhone?.trim();
+      final isGenericName = customerNameClean.toLowerCase() == 'pelanggan' || customerNameClean == '-';
+      final hasValidPhone = normalizePhone(customerPhoneClean).isNotEmpty;
 
-      if (customerNameClean.isNotEmpty) {
+      if (customerNameClean.isNotEmpty && (!isGenericName || hasValidPhone)) {
         final allExisting = await txn.query('customers');
         final custMap = findCustomerInList(allExisting, name: customerNameClean, phone: customerPhoneClean);
 
@@ -1747,14 +1757,26 @@ class DatabaseHelper {
         if (cleanName.isEmpty && cleanPhone.isEmpty) continue;
 
         final matchedOrders = allOrders.where((o) {
-          final isPhoneMatch = cleanPhone.isNotEmpty &&
-              o.customerPhone != null &&
-              normalizePhone(o.customerPhone) == cleanPhone;
-          final isNameMatch = cleanName.isNotEmpty &&
-              cleanName != 'pelanggan' &&
-              cleanName != '-' &&
-              o.customerName.trim().toLowerCase() == cleanName;
-          return isPhoneMatch || isNameMatch;
+          final orderPhone = o.customerPhone != null ? normalizePhone(o.customerPhone) : '';
+          final orderName = o.customerName.trim().toLowerCase();
+
+          // If both have phone numbers, phone MUST match
+          if (cleanPhone.isNotEmpty && orderPhone.isNotEmpty) {
+            return orderPhone == cleanPhone;
+          }
+          if (cleanPhone.isNotEmpty && orderPhone == cleanPhone) {
+            return true;
+          }
+          // Name matching only if there is no phone conflict
+          if (cleanName.isNotEmpty && cleanName != 'pelanggan' && cleanName != '-') {
+            if (orderName == cleanName) {
+              if (cleanPhone.isNotEmpty && orderPhone.isNotEmpty && cleanPhone != orderPhone) {
+                return false;
+              }
+              return true;
+            }
+          }
+          return false;
         }).toList();
 
         if (matchedOrders.isEmpty) continue;
@@ -1803,8 +1825,17 @@ class DatabaseHelper {
         final int calculatedActive = (orderWash - totalStampsUsedInOrders).clamp(0, 999999);
         final int currentActive = (cust['wash_count_active'] as num?)?.toInt() ?? 0;
         final int currentLifetime = (cust['wash_count_lifetime'] as num?)?.toInt() ?? 0;
+        final int currentDry = (cust['dry_count_lifetime'] as num?)?.toInt() ?? 0;
+        final int currentStore = (cust['store_item_count_lifetime'] as num?)?.toInt() ?? 0;
+        final int currentIron = (cust['iron_count_lifetime'] as num?)?.toInt() ?? 0;
+        final int currentSpent = (cust['total_spent_lifetime'] as num?)?.toInt() ?? 0;
 
-        if (calculatedActive > currentActive || orderWash > currentLifetime) {
+        if (calculatedActive > currentActive ||
+            orderWash > currentLifetime ||
+            orderDry != currentDry ||
+            orderStore != currentStore ||
+            orderIron != currentIron ||
+            orderSpent != currentSpent) {
           await db.update(
             'customers',
             {
@@ -2083,12 +2114,15 @@ class DatabaseHelper {
     int lifetimeSpent = (cust?['total_spent_lifetime'] as num?)?.toInt() ?? 0;
 
     // Also calculate from actual historical orders for backfilling accuracy and 100% data consistency
+    final rawCustName = cust?['name']?.toString() ?? '';
+    final rawCustPhone = cust?['phone']?.toString() ?? '';
+
     final customerCleanName = name?.trim().isNotEmpty == true
         ? name!.trim()
-        : (cust != null ? DbEncryptionHelper.decrypt(cust['name']).trim() : '');
+        : (rawCustName.isNotEmpty ? DbEncryptionHelper.decrypt(rawCustName).trim() : '');
     final customerCleanPhone = phone?.trim().isNotEmpty == true
         ? phone!.trim()
-        : (cust != null ? DbEncryptionHelper.decrypt(cust['phone']).trim() : '');
+        : (rawCustPhone.isNotEmpty ? DbEncryptionHelper.decrypt(rawCustPhone).trim() : '');
 
     // Load SharedPreferences for loyalty settings
     final prefs = await SharedPreferences.getInstance();
@@ -2102,14 +2136,26 @@ class DatabaseHelper {
         final lowerCleanName = customerCleanName.toLowerCase();
 
         final matchedOrders = allOrders.where((o) {
-          final isPhoneMatch = normCleanPhone.isNotEmpty &&
-              o.customerPhone != null &&
-              normalizePhone(o.customerPhone) == normCleanPhone;
-          final isNameMatch = lowerCleanName.isNotEmpty &&
-              lowerCleanName != 'pelanggan' &&
-              lowerCleanName != '-' &&
-              o.customerName.trim().toLowerCase() == lowerCleanName;
-          return isPhoneMatch || isNameMatch;
+          final orderPhone = o.customerPhone != null ? normalizePhone(o.customerPhone) : '';
+          final orderName = o.customerName.trim().toLowerCase();
+
+          // If both have phone numbers, phone MUST match
+          if (normCleanPhone.isNotEmpty && orderPhone.isNotEmpty) {
+            return orderPhone == normCleanPhone;
+          }
+          if (normCleanPhone.isNotEmpty && orderPhone == normCleanPhone) {
+            return true;
+          }
+          // Name matching only if there is no phone conflict
+          if (lowerCleanName.isNotEmpty && lowerCleanName != 'pelanggan' && lowerCleanName != '-') {
+            if (orderName == lowerCleanName) {
+              if (normCleanPhone.isNotEmpty && orderPhone.isNotEmpty && normCleanPhone != orderPhone) {
+                return false;
+              }
+              return true;
+            }
+          }
+          return false;
         }).toList();
 
         int orderWash = 0;
@@ -2173,7 +2219,17 @@ class DatabaseHelper {
         if (cust != null) {
           final int dbActive = (cust['wash_count_active'] as num?)?.toInt() ?? 0;
           final int dbLifetime = (cust['wash_count_lifetime'] as num?)?.toInt() ?? 0;
-          if (activeStamps != dbActive || lifetimeWash != dbLifetime) {
+          final int dbSpent = (cust['total_spent_lifetime'] as num?)?.toInt() ?? 0;
+          final int dbDry = (cust['dry_count_lifetime'] as num?)?.toInt() ?? 0;
+          final int dbIron = (cust['iron_count_lifetime'] as num?)?.toInt() ?? 0;
+          final int dbStore = (cust['store_item_count_lifetime'] as num?)?.toInt() ?? 0;
+
+          if (activeStamps != dbActive ||
+              lifetimeWash != dbLifetime ||
+              lifetimeSpent != dbSpent ||
+              lifetimeDry != dbDry ||
+              lifetimeIron != dbIron ||
+              lifetimeStore != dbStore) {
             await db.update('customers', {
               'wash_count_active': activeStamps,
               'wash_count_lifetime': lifetimeWash,

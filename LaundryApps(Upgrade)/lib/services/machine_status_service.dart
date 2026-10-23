@@ -437,11 +437,13 @@ class MachineStatusService {
     }
   }
 
+  int _consecutiveConnectivityFailures = 0;
+
   /// v2: Fetch connectivity status from Python server
   Future<void> _fetchConnectivity() async {
     try {
       final uri = Uri.parse('$_dashboardUrl/api/connectivity');
-      final resp = await http.get(uri).timeout(const Duration(seconds: 4));
+      final resp = await http.get(uri).timeout(const Duration(seconds: 8));
       if (resp.statusCode == 200) {
         final data = _safeJsonDecode(resp.body, statusCode: resp.statusCode);
         _internetOk = data['internet'] == true;
@@ -450,19 +452,28 @@ class MachineStatusService {
         _waOk = data['whatsapp'] == true;
         _thinqDeviceCount = data['thinq_devices'] ?? 0;
         _bardiDeviceCount = data['bardi_devices'] ?? 0;
+        _consecutiveConnectivityFailures = 0;
       } else {
+        _consecutiveConnectivityFailures++;
+        if (_consecutiveConnectivityFailures >= 3) {
+          _internetOk = false;
+          _thinqOk = false;
+          _bardiOk = false;
+          _waOk = false;
+        }
+      }
+    } catch (e) {
+      debugPrint('[MachineStatusService] _fetchConnectivity error: $e');
+      _consecutiveConnectivityFailures++;
+      // Only set to false and trigger service recovery after 3 consecutive failures (30 seconds)
+      // This completely prevents status pills flickering between green and red on minor latency!
+      if (_consecutiveConnectivityFailures >= 3) {
         _internetOk = false;
         _thinqOk = false;
         _bardiOk = false;
         _waOk = false;
+        BackendServicesManager.instance.ensureServicesRunning();
       }
-    } catch (e, stack) {
-      debugPrint('[MachineStatusService] _fetchConnectivity error: $e\n$stack');
-      _internetOk = false;
-      _thinqOk = false;
-      _bardiOk = false;
-      _waOk = false;
-      BackendServicesManager.instance.ensureServicesRunning();
     }
     _notifier.value++;
   }

@@ -352,7 +352,7 @@ def clear_customer_info(entity_id):
 
 
 def set_machine_unready(entity_id, duration_seconds=300, source='customer',
-                        customer_name=None, customer_phone=None):
+                        customer_name=None, customer_phone=None, order_id=None):
     """Set machine to unready status (monitoring booking window).
 
     In v2 monitoring-only mode, this only:
@@ -371,15 +371,15 @@ def set_machine_unready(entity_id, duration_seconds=300, source='customer',
         active_countdown_threads[entity_id] = True
 
     # Save customer info
-    if customer_name:
-        set_customer_info(entity_id, customer_name, customer_phone)
+    if customer_name or customer_phone or order_id:
+        set_customer_info(entity_id, customer_name, customer_phone, order_id=order_id)
 
     # Save to database for persistence (include customer info and initial checkpoint)
     database.save_active_timer(
         entity_id, end_time, source=source, duration_minutes=duration_minutes,
         customer_name=customer_name, customer_phone=customer_phone,
         last_remain_seconds=duration_seconds, is_running=0, run_state="Idle",
-        wa_start_sent=0, wa_completion_sent=0
+        wa_start_sent=0, wa_completion_sent=0, order_id=order_id
     )
 
     # Initialize state transition tracker for WA notifications
@@ -493,12 +493,16 @@ def on_thinq_state_change(entity_id, new_run_state, remain_time_str, is_complete
             db_timer = database.get_active_timer(entity_id)
             source = db_timer['source'] if db_timer and 'source' in db_timer else 'customer'
         except Exception:
+            db_timer = None
             source = 'customer'
+
+        timer_order_id = info.get("order_id") or (db_timer.get("order_id") if db_timer else None)
 
         database.save_active_timer(
             entity_id, end_time, source=source, duration_minutes=40,
             customer_name=customer_name, customer_phone=customer_phone,
-            is_running=1, run_state=new_run_state
+            is_running=1, run_state=new_run_state,
+            order_id=timer_order_id
         )
     
     # Check remaining time for early WA trigger (≤3 minutes)
@@ -830,9 +834,9 @@ def resume_active_timers():
         is_lg_machine = entity_id in lg_manager.get_discovered_devices()
 
         # Restore customer info (always, even if timer expired, since machine is not released!)
-        if customer_name:
+        if customer_name or customer_phone or timer.get('order_id'):
             saved_order_id = timer.get('order_id')
-            if not saved_order_id:
+            if not saved_order_id and customer_phone:
                 saved_order_id = get_active_order_for_customer(customer_phone, customer_name)
             set_customer_info(entity_id, customer_name, customer_phone, order_id=saved_order_id)
 

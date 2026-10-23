@@ -5,6 +5,8 @@
 # Databases & local configs
 laundry.db
 laundry.db-journal
+*.db-shm
+*.db-wal
 config.json
 smartplug_controller/devices.json
 
@@ -21,7 +23,10 @@ __pycache__/
 *.pyo
 *.pyd
 
-# Nuitka build artifacts
+# Build and distribution artifacts
+build/
+dist/
+.dart_tool/
 *.build/
 *.dist/
 *.onefile-build/

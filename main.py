@@ -1556,43 +1556,42 @@ def api_wa_outbox():
 @app.route('/api/connectivity')
 @api_app.route('/api/connectivity')
 def api_connectivity():
-    """Get connectivity status for Internet, LG ThinQ, Bardi Tuya, and WA Service."""
-    # Internet check
+    """Get connectivity status for Internet, LG ThinQ, Bardi Tuya, and WA Service (non-blocking)."""
+    # 1. Fast internet check (0.3s max)
     internet_ok = False
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(3)
+        s.settimeout(0.3)
         s.connect(("8.8.8.8", 80))
         s.close()
         internet_ok = True
     except Exception:
         pass
-    
-    # LG ThinQ check (are we getting data from devices and connection is healthy?)
-    thinq_ok = (len(lg_manager.get_discovered_devices()) > 0) and not lg_manager.thinq_degraded
 
-    # Bardi Tuya check (verify if devices are actually reachable via LAN or Cloud)
+    # 2. LG ThinQ check (0ms in-memory query)
+    discovered = lg_manager.get_discovered_devices()
+    thinq_ok = (len(discovered) > 0) and not lg_manager.thinq_degraded
+
+    # 3. Bardi Tuya check (0ms in-memory cache lookup - NEVER block with live network requests here)
     bardi_devices = tuya_manager.get_cz_devices()
     bardi_online_count = 0
     for d in bardi_devices:
         d_name = d.get("name")
         if d_name:
             stat = tuya_manager.get_cached_dryer_status(d_name)
-            if not stat:
-                stat = tuya_manager.get_dryer_status(d_name)
             if stat and stat.get("online") and stat.get("success"):
                 bardi_online_count += 1
 
     bardi_ok = (bardi_online_count > 0)
 
-    # WA service check
+    # 4. WA service check (fast cached status from wa_bridge)
     wa_status = wa_bridge.get_wa_status()
-    wa_ok = wa_status.get("connected", False)
+    wa_ok = bool(wa_status.get("connected", False))
 
     return jsonify({
         "internet": internet_ok,
         "thinq": thinq_ok,
-        "thinq_devices": len(lg_manager.get_discovered_devices()),
+        "thinq_devices": len(discovered),
         "bardi": bardi_ok,
         "bardi_devices": len(bardi_devices),
         "bardi_online_devices": bardi_online_count,

@@ -57,30 +57,30 @@ class BackendServicesManager {
     return validDirs;
   }
 
-  Future<bool> isPythonReady({Duration timeout = const Duration(seconds: 2)}) async {
+  Future<bool> isPythonReady({Duration timeout = const Duration(seconds: 3)}) async {
     final stopwatch = Stopwatch()..start();
     while (stopwatch.elapsed < timeout) {
       try {
-        final resp = await http.get(Uri.parse('http://127.0.0.1:5001/')).timeout(const Duration(milliseconds: 600));
+        final resp = await http.get(Uri.parse('http://127.0.0.1:5001/')).timeout(const Duration(milliseconds: 1500));
         if (resp.statusCode >= 200 && resp.statusCode < 500) {
           return true;
         }
       } catch (_) {}
-      await Future.delayed(const Duration(milliseconds: 200));
+      await Future.delayed(const Duration(milliseconds: 250));
     }
     return false;
   }
 
-  Future<bool> isNodeReady({Duration timeout = const Duration(seconds: 2)}) async {
+  Future<bool> isNodeReady({Duration timeout = const Duration(seconds: 3)}) async {
     final stopwatch = Stopwatch()..start();
     while (stopwatch.elapsed < timeout) {
       try {
-        final resp = await http.get(Uri.parse('http://127.0.0.1:3000/status')).timeout(const Duration(milliseconds: 600));
+        final resp = await http.get(Uri.parse('http://127.0.0.1:3000/status')).timeout(const Duration(milliseconds: 1500));
         if (resp.statusCode >= 200 && resp.statusCode < 500) {
           return true;
         }
       } catch (_) {}
-      await Future.delayed(const Duration(milliseconds: 200));
+      await Future.delayed(const Duration(milliseconds: 250));
     }
     return false;
   }
@@ -91,8 +91,8 @@ class BackendServicesManager {
 
   Future<void> ensureServicesRunning() async {
     if (_isStarting) return;
-    final pythonOk = await isPythonReady(timeout: const Duration(milliseconds: 500));
-    final nodeOk = await isNodeReady(timeout: const Duration(milliseconds: 500));
+    final pythonOk = await isPythonReady(timeout: const Duration(seconds: 2));
+    final nodeOk = await isNodeReady(timeout: const Duration(seconds: 2));
     if (!pythonOk || !nodeOk) {
       debugPrint('[ServicesManager] Services check: Python=$pythonOk, Node=$nodeOk. Running startServices...');
       await startServices();
@@ -101,10 +101,10 @@ class BackendServicesManager {
 
   void startWatchdog() {
     _watchdogTimer?.cancel();
-    _watchdogTimer = Timer.periodic(const Duration(seconds: 12), (_) async {
+    _watchdogTimer = Timer.periodic(const Duration(seconds: 30), (_) async {
       if (_isStarting) return;
-      final pythonOk = await isPythonReady(timeout: const Duration(milliseconds: 800));
-      final nodeOk = await isNodeReady(timeout: const Duration(milliseconds: 800));
+      final pythonOk = await isPythonReady(timeout: const Duration(seconds: 3));
+      final nodeOk = await isNodeReady(timeout: const Duration(seconds: 3));
       if (!pythonOk || !nodeOk) {
         debugPrint('[ServicesManager Watchdog] Service offline: Python=$pythonOk, Node=$nodeOk. Auto-recovering...');
         await startServices();
@@ -123,7 +123,7 @@ class BackendServicesManager {
     debugPrint('[ServicesManager] Candidate search dirs: $candidateDirs');
 
     // 1. Start Python server if not already responding
-    final pythonAlreadyReady = await isPythonReady(timeout: const Duration(milliseconds: 400));
+    final pythonAlreadyReady = await isPythonReady(timeout: const Duration(seconds: 2));
     if (!pythonAlreadyReady) {
       File? pythonExe;
       File? pythonScript;
@@ -190,7 +190,7 @@ class BackendServicesManager {
     }
 
     // 2. Start Node.js WhatsApp microservice if not already responding
-    final nodeAlreadyReady = await isNodeReady(timeout: const Duration(milliseconds: 400));
+    final nodeAlreadyReady = await isNodeReady(timeout: const Duration(seconds: 2));
     if (!nodeAlreadyReady) {
       File? nodeExe;
       File? nodeScript;

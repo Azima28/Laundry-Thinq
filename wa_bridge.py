@@ -61,15 +61,29 @@ def _format_template(template, **kwargs):
     return msg
 
 
+_last_wa_status = {"connected": False, "error": "WA service initializing"}
+_last_wa_status_time = 0
+
 def get_wa_status():
-    """Check WhatsApp service connection status."""
+    """Check WhatsApp service connection status (fast cached for 3s to prevent blocking)."""
+    global _last_wa_status, _last_wa_status_time
+    now = time.time()
+    if now - _last_wa_status_time < 3.0:
+        return _last_wa_status
+
     try:
-        resp = requests.get(f"{WA_SERVICE_URL}/status", timeout=5)
+        resp = requests.get(f"{WA_SERVICE_URL}/status", timeout=1.0)
         if resp.status_code == 200:
-            return resp.json()
+            _last_wa_status = resp.json()
+            _last_wa_status_time = now
+            return _last_wa_status
     except Exception:
         pass
-    return {"connected": False, "error": "WA service not reachable"}
+
+    if now - _last_wa_status_time > 10.0:
+        _last_wa_status = {"connected": False, "error": "WA service not reachable"}
+        _last_wa_status_time = now
+    return _last_wa_status
 
 
 def _normalize_phone(phone):

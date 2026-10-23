@@ -339,72 +339,56 @@ function findBrowserExecutable() {
 const browserExecutable = findBrowserExecutable();
 
 let client = null;
+let cdpSession = null;
+let cdpWindowId = null;
 
-function runPowerShellScript(script) {
-    return new Promise((resolve) => {
-        try {
-            const b64 = Buffer.from(script, 'utf16le').toString('base64');
-            const { exec } = require('child_process');
-            exec(`powershell -NoProfile -NonInteractive -EncodedCommand ${b64}`, (err) => {
-                resolve();
+async function getCdpSession() {
+    if (!client || !client.pupPage) return null;
+    try {
+        if (!cdpSession || client.pupPage.isClosed()) {
+            cdpSession = await client.pupPage.target().createCDPSession();
+            const res = await cdpSession.send('Browser.getWindowForTarget');
+            cdpWindowId = res.windowId;
+        }
+        return { session: cdpSession, windowId: cdpWindowId };
+    } catch (_) {
+        cdpSession = null;
+        cdpWindowId = null;
+        return null;
+    }
+}
+
+async function hideWhatsAppWindow() {
+    try {
+        const cdp = await getCdpSession();
+        if (cdp) {
+            await cdp.session.send('Browser.setWindowBounds', {
+                windowId: cdp.windowId,
+                bounds: { windowState: 'minimized' }
             });
-        } catch (_) {
-            resolve();
+            console.log('[WA GUI] Jendela WhatsApp Web diminimalkan ke background (layanan tetap aktif).');
         }
-    });
+    } catch (err) {
+        console.error('[WA GUI] Gagal meminimalkan jendela via CDP:', err.message);
+    }
 }
 
-function hideWhatsAppWindow() {
-    let pid = 0;
-    if (client && client.pupBrowser && client.pupBrowser.process()) {
-        try { pid = client.pupBrowser.process().pid || 0; } catch (_) {}
+async function showWhatsAppWindow() {
+    try {
+        const cdp = await getCdpSession();
+        if (cdp) {
+            await cdp.session.send('Browser.setWindowBounds', {
+                windowId: cdp.windowId,
+                bounds: { windowState: 'normal' }
+            });
+        }
+        if (client && client.pupPage) {
+            await client.pupPage.bringToFront().catch(() => {});
+        }
+        console.log('[WA GUI] Jendela WhatsApp Web dipulihkan dan ditampilkan di depan.');
+    } catch (err) {
+        console.error('[WA GUI] Gagal menampilkan jendela via CDP:', err.message);
     }
-    const ns = 'HideApp_' + Date.now();
-    const script = `
-        Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);' -Name 'WinApi' -Namespace '${ns}' -PassThru | Out-Null
-        $targetPids = @(${pid})
-        if (${pid} -ne 0) {
-            try {
-                $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = ${pid}" -ErrorAction SilentlyContinue
-                if ($children) { foreach ($c in $children) { $targetPids += $c.ProcessId } }
-            } catch {}
-        }
-        $procs = Get-Process chrome, msedge -ErrorAction SilentlyContinue | Where-Object { ($targetPids -contains $_.Id -or $_.MainWindowTitle -like "*WhatsApp*") -and $_.MainWindowHandle -ne 0 }
-        foreach ($p in $procs) {
-            [${ns}.WinApi]::ShowWindow($p.MainWindowHandle, 0)
-        }
-    `;
-    runPowerShellScript(script);
-    console.log('[WA GUI] WhatsApp window hidden to background (service remains active and running).');
-}
-
-function showWhatsAppWindow() {
-    let pid = 0;
-    if (client && client.pupBrowser && client.pupBrowser.process()) {
-        try { pid = client.pupBrowser.process().pid || 0; } catch (_) {}
-    }
-    const ns = 'ShowApp_' + Date.now();
-    const script = `
-        Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);' -Name 'WinApi' -Namespace '${ns}' -PassThru | Out-Null
-        $targetPids = @(${pid})
-        if (${pid} -ne 0) {
-            try {
-                $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = ${pid}" -ErrorAction SilentlyContinue
-                if ($children) { foreach ($c in $children) { $targetPids += $c.ProcessId } }
-            } catch {}
-        }
-        $procs = Get-Process chrome, msedge -ErrorAction SilentlyContinue | Where-Object { ($targetPids -contains $_.Id -or $_.MainWindowTitle -like "*WhatsApp*") -and $_.MainWindowHandle -ne 0 }
-        foreach ($p in $procs) {
-            [${ns}.WinApi]::ShowWindow($p.MainWindowHandle, 9)
-            [${ns}.WinApi]::ShowWindow($p.MainWindowHandle, 5)
-            [${ns}.WinApi]::SetForegroundWindow($p.MainWindowHandle)
-        }
-    `;
-    runPowerShellScript(script);
-    if (client && client.pupPage) {
-        client.pupPage.bringToFront().catch(() => {});
-    }
-    console.log('[WA GUI] WhatsApp window restored and brought to front.');
 }
 
 function createNewClient() {
@@ -450,6 +434,8 @@ function bindClientEvents(c) {
 }
 
 let shouldShowWindowOnReady = false;
+let isIntentionalDestroy = false;
+let reconnectTimer = null;
 
 async function initializeClient(options = {}) {
     if (options.showWindow !== undefined) {
@@ -462,21 +448,32 @@ async function initializeClient(options = {}) {
 
     if (isReady && client && client.pupBrowser && client.pupBrowser.isConnected()) {
         console.log('[WA] WhatsApp client is already active and connected. Showing window...');
-        showWhatsAppWindow();
+        await showWhatsAppWindow();
         return;
+    }
+
+    // Cancel any pending reconnect timer
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
     }
 
     isInitializing = true;
     currentQR = null;
     console.log(`[WA] Initializing WhatsApp client (showWindow=${shouldShowWindowOnReady})...`);
 
-    // Destroy dead client if exists
+    // Destroy dead client if exists safely without triggering auto-reconnect cascade
     if (client) {
+        isIntentionalDestroy = true;
         try {
             await client.destroy();
         } catch (_) {}
         client = null;
+        isIntentionalDestroy = false;
     }
+
+    cdpSession = null;
+    cdpWindowId = null;
 
     client = createNewClient();
 
@@ -491,15 +488,22 @@ async function initializeClient(options = {}) {
                 isInitializing = false;
                 clientInfo = null;
                 currentQR = null;
-                // DO NOT call markAuthenticated(false) on disconnect!
-                // The session credentials in AUTH_DATA_PATH remain valid.
-                // Auto-reconnect in background after 1.5 seconds so messages keep working!
-                setTimeout(() => {
-                    if (!isReady && !isInitializing && hasSavedSession()) {
-                        console.log('[WA] Auto-reconnecting WhatsApp client in background after browser close...');
-                        initializeClient({ showWindow: false });
-                    }
-                }, 1500);
+                cdpSession = null;
+                cdpWindowId = null;
+
+                // If this disconnect was intentional (client.destroy), do not trigger auto-reconnect
+                if (isIntentionalDestroy || isDestroying) return;
+
+                // Debounced single auto-reconnect in background after 3 seconds
+                if (!reconnectTimer && hasSavedSession()) {
+                    console.log('[WA] Auto-reconnecting WhatsApp client in background in 3s...');
+                    reconnectTimer = setTimeout(() => {
+                        reconnectTimer = null;
+                        if (!isReady && !isInitializing && hasSavedSession()) {
+                            initializeClient({ showWindow: false });
+                        }
+                    }, 3000);
+                }
             });
         }
 
@@ -518,7 +522,7 @@ async function initializeClient(options = {}) {
                     try {
                         await dialog.dismiss();
                     } catch (_) {}
-                    hideWhatsAppWindow();
+                    await hideWhatsAppWindow();
                 }
             });
 
@@ -593,6 +597,29 @@ function onQrReceived(qr) {
     console.log('[WA] New QR code generated. Siap dipindai dari layar Pengaturan maupun jendela Web.');
 }
 
+async function applyIdbPatch(page) {
+    if (!page) return;
+    try {
+        await page.evaluate(() => {
+            if (window._idbUndefinedKeyPatchApplied) return;
+            window._idbUndefinedKeyPatchApplied = true;
+
+            const origGet = IDBObjectStore.prototype.get;
+            IDBObjectStore.prototype.get = function patchedGet(key) {
+                if (key === undefined || key === null || key === '') {
+                    // Use a sentinel key guaranteed to not exist — avoids the DataError
+                    return origGet.call(this, '\u0000__NEVER_MATCH_SENTINEL__\u0000');
+                }
+                return origGet.call(this, key);
+            };
+            console.log('[IDBPatch] IDBObjectStore.get patched — undefined key → sentinel (never-match)');
+        });
+        console.log('[IDBPatch] Browser IDB patch applied successfully');
+    } catch (patchErr) {
+        console.error('[IDBPatch] Failed to apply IDB patch:', patchErr.message);
+    }
+}
+
 async function onClientReady() {
     isReady = true;
     isInitializing = false;
@@ -607,9 +634,9 @@ async function onClientReady() {
     console.log('========================================\n');
 
     if (shouldShowWindowOnReady) {
-        showWhatsAppWindow();
+        await showWhatsAppWindow();
     } else {
-        hideWhatsAppWindow();
+        await hideWhatsAppWindow();
     }
 
     if (client && client.pupPage) {
@@ -1385,18 +1412,24 @@ function onDisconnected(reason) {
     isInitializing = false;
     clientInfo = null;
     currentQR = null;
+    cdpSession = null;
+    cdpWindowId = null;
     if (reason === 'LOGOUT') {
         markAuthenticated(false);
     }
 
-    // Auto-reconnect in background after 2 seconds so service stays alive
-    setTimeout(() => {
-        const now = Date.now();
-        if (now - lastRequestTime < 60000 || hasSavedSession()) {
-            console.log('[WA] Attempting to reconnect WhatsApp client in background...');
-            initializeClient({ showWindow: false });
-        }
-    }, 2000);
+    if (isIntentionalDestroy || isDestroying) return;
+
+    // Auto-reconnect in background after 3 seconds so service stays alive
+    if (!reconnectTimer && (hasSavedSession() || (Date.now() - lastRequestTime < 60000))) {
+        console.log('[WA] Attempting to reconnect WhatsApp client in background in 3s...');
+        reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            if (!isReady && !isInitializing && hasSavedSession()) {
+                initializeClient({ showWindow: false });
+            }
+        }, 3000);
+    }
 }
 
 // --- API Endpoints ---
@@ -1419,11 +1452,11 @@ app.get('/open-gui', (req, res) => {
                 return;
             }
 
-            // Window is already active (either visible or hidden in background), unhide and bring to front
-            showWhatsAppWindow();
+            // Window is already active (either visible or minimized in background), restore and bring to front via CDP
+            await showWhatsAppWindow();
         } catch (e) {
             console.error('[WA GUI] Error opening GUI:', e.message);
-            initializeClient({ showWindow: true });
+            await initializeClient({ showWindow: true });
         }
     })();
 });
@@ -1434,9 +1467,6 @@ app.get('/open-gui', (req, res) => {
  */
 app.get('/status', (req, res) => {
     lastRequestTime = Date.now();
-    if (!isReady && !isInitializing && currentQR === null && !isDestroying && hasSavedSession()) {
-        initializeClient({ showWindow: false });
-    }
     const phoneNumber = clientInfo?.wid?.user || null;
     res.json({
         connected: isReady,
