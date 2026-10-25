@@ -387,7 +387,8 @@ def set_machine_unready(entity_id, duration_seconds=300, source='customer',
         state_transitions[entity_id] = {
             "last_state": "Idle",
             "wa_start_sent": False,
-            "wa_completion_sent": False
+            "wa_completion_sent": False,
+            "cycle_completed": False
         }
 
     # Start countdown broadcast
@@ -395,18 +396,32 @@ def set_machine_unready(entity_id, duration_seconds=300, source='customer',
 
 
 def _expire_booking(entity_id):
-    """Handle expiration of booking window without starting (status goes READY, keeping customer)."""
-    print(f"[Timer] Booking window expired for {entity_id}, setting READY (keeping customer)")
+    """Handle expiration of booking window without starting (auto-release machine cleanly)."""
+    print(f"[Timer] Booking window expired for {entity_id}. Auto-releasing machine cleanly.")
 
-    # Clean up memory status so get_machine_status() returns 'ready'
+    # 1. Clean up memory status & cancel countdown thread
     with machine_status_lock:
+        active_countdown_threads[entity_id] = False
+        countdown_generation[entity_id] = countdown_generation.get(entity_id, 0) + 1
         if entity_id in machine_status:
             del machine_status[entity_id]
 
-    # Broadcast READY/IDLE state (preserving customer name)
-    info = get_customer_info(entity_id)
-    cust_name = info.get("name") or "-"
-    off_state = f"{entity_id}|Ready|Idle|--:--|-|-|0|{cust_name}"
+    # 2. Log booking expiration
+    database.log_usage(entity_id, "BOOKING_EXPIRED", source='system')
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    broadcast(f"LOG|{now_str}|{entity_id}|BOOKING_EXPIRED|{entity_id}|system")
+
+    # 3. Clean database active timer
+    database.remove_active_timer(entity_id)
+
+    # 4. Clean customer info and state transitions
+    clear_customer_info(entity_id)
+    with state_transitions_lock:
+        if entity_id in state_transitions:
+            del state_transitions[entity_id]
+
+    # 5. Broadcast clean Ready/Idle state
+    off_state = f"{entity_id}|Ready|Idle|--:--|-|-|0|-"
     lg_manager.latest_state[entity_id] = off_state
     broadcast(off_state)
 
@@ -461,14 +476,63 @@ def on_thinq_state_change(entity_id, new_run_state, remain_time_str, is_complete
         last_state = tracker.get("last_state", "Idle")
         wa_start_sent = tracker.get("wa_start_sent", False)
         wa_completion_sent = tracker.get("wa_completion_sent", False)
-    
+        cycle_completed = tracker.get("cycle_completed", False)
+
     # Get customer info for this machine
     info = get_customer_info(entity_id)
     customer_name = info.get("name")
     customer_phone = info.get("phone")
-    
+
     # Transition: Idle -> Running (machine started washing)
     is_running = new_run_state not in ("Idle", "-", "", "Ready", "Standby")
+
+    with machine_status_lock:
+        has_active_countdown = active_countdown_threads.get(entity_id, False)
+
+    # CASE 1 FIX: Ghost Session Hijacking Prevention
+    # If the previous cycle was already completed (last_state == "Completed" or cycle_completed is True)
+    # and the machine physically starts running AGAIN without an active booking countdown from POS:
+    # the previous customer's session has finished! Auto-release previous customer and start clean unassigned run.
+    if is_running and (last_state == "Completed" or cycle_completed) and not has_active_countdown:
+        prev_name = customer_name or "Pelanggan"
+        print(f"[LG] Physical cycle started on {entity_id} after previous cycle for {prev_name} completed.")
+        print(f"[LG] Auto-releasing {prev_name} to prevent ghost session hijacking.")
+
+        # 1. Clear previous customer info
+        clear_customer_info(entity_id)
+        customer_name = None
+        customer_phone = None
+        info = {}
+
+        # 2. Reset state transitions for this new unassigned cycle
+        with state_transitions_lock:
+            state_transitions[entity_id] = {
+                "last_state": new_run_state,
+                "wa_start_sent": True,  # Hardware-only unassigned cycle: suppress WA start
+                "wa_completion_sent": False,
+                "cycle_completed": False
+            }
+            wa_start_sent = True
+            wa_completion_sent = False
+            cycle_completed = False
+
+        # 3. Create 40-minute backup timer in memory and DB
+        end_time = datetime.now() + timedelta(minutes=40)
+        with machine_status_lock:
+            machine_status[entity_id] = end_time
+
+        database.save_active_timer(
+            entity_id, end_time, source='hardware', duration_minutes=40,
+            customer_name=None, customer_phone=None,
+            is_running=1, run_state=new_run_state
+        )
+
+        # 4. Broadcast state as unassigned running
+        state = f"{entity_id}|Running|{new_run_state}|{remain_time_str}|-|-|0|-"
+        lg_manager.latest_state[entity_id] = state
+        broadcast(state)
+        return
+
     if is_running:
         # Cancel any 5-minute booking countdown thread because machine has physically started running
         with machine_status_lock:
@@ -482,6 +546,7 @@ def on_thinq_state_change(entity_id, new_run_state, remain_time_str, is_complete
             if entity_id in state_transitions:
                 state_transitions[entity_id]["wa_start_sent"] = True
                 state_transitions[entity_id]["last_state"] = new_run_state
+                state_transitions[entity_id]["cycle_completed"] = False
 
         # Set target end time to 40 minutes from now as a backup run timer
         end_time = datetime.now() + timedelta(minutes=40)
@@ -565,6 +630,7 @@ def on_thinq_state_change(entity_id, new_run_state, remain_time_str, is_complete
         with state_transitions_lock:
             if entity_id in state_transitions:
                 state_transitions[entity_id]["wa_completion_sent"] = True
+                state_transitions[entity_id]["cycle_completed"] = True
 
         order_id = info.get("order_id")
         if order_id:
@@ -578,6 +644,11 @@ def on_thinq_state_change(entity_id, new_run_state, remain_time_str, is_complete
                 del machine_status[entity_id]
         database.remove_active_timer(entity_id)
 
+        with state_transitions_lock:
+            if entity_id in state_transitions:
+                state_transitions[entity_id]["cycle_completed"] = True
+                state_transitions[entity_id]["last_state"] = "Completed"
+
         # Retain customer name and mark completed flag as 1 so Flutter cards show "Selesai (WA Terkirim)"
         cust_name_str = customer_name if customer_name else "-"
         output = f"{entity_id}|Ready|Completed|0:00|-|-|1|{cust_name_str}"
@@ -588,6 +659,8 @@ def on_thinq_state_change(entity_id, new_run_state, remain_time_str, is_complete
     with state_transitions_lock:
         if entity_id in state_transitions:
             state_transitions[entity_id]["last_state"] = new_run_state
+            if new_run_state in ("Completed", "End", "Finish"):
+                state_transitions[entity_id]["cycle_completed"] = True
 
 
 def _start_countdown_broadcast(entity_id, end_time, duration_minutes=5):
@@ -1040,7 +1113,8 @@ def start_machine_monitoring(entity_id, customer_name=None, customer_phone=None,
         state_transitions[entity_id] = {
             "last_state": run_state_init,
             "wa_start_sent": True if is_running_now else False,
-            "wa_completion_sent": False
+            "wa_completion_sent": False,
+            "cycle_completed": False
         }
 
     with machine_status_lock:

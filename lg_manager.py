@@ -682,6 +682,12 @@ async def lg_polling_loop():
                             tracker["was_completed"] = is_run_completed
                             completion_tracker[target_name] = tracker
 
+                        try:
+                            import machine_manager
+                            machine_manager.on_thinq_state_change(target_name, run_state, remain_time, is_run_completed)
+                        except Exception as wa_err:
+                            print(f"[LG PAT] WA notification error for {target_name}: {wa_err}")
+
                         output = f"{target_name}|{state}|{run_state}|{remain_time}|{current_course}|{error_msg}|{completed_str}"
 
                         cust_name = _get_customer_name(target_name)
@@ -692,12 +698,6 @@ async def lg_polling_loop():
 
                         latest_state[target_name] = output
                         broadcast(output)
-
-                        try:
-                            import machine_manager
-                            machine_manager.on_thinq_state_change(target_name, run_state, remain_time, is_run_completed)
-                        except Exception as wa_err:
-                            print(f"[LG PAT] WA notification error for {target_name}: {wa_err}")
 
                         # Calculate and set the next smart polling time
                         remain_minutes = 999

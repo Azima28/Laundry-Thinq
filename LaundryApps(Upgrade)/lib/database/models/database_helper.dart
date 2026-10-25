@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
 import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
@@ -1390,6 +1391,48 @@ class DatabaseHelper {
       where: "status = 'Sended' AND started_at < ?",
       whereArgs: [thirtyMinutesAgo.toIso8601String()],
     );
+  }
+
+  /// Cancel latest uncompleted usage record for a machine (used when booking expires or is cancelled)
+  Future<int> cancelLatestUsageForMachine({
+    required int machineId,
+    String? customerName,
+  }) async {
+    final db = await database;
+    try {
+      final String whereClause = customerName != null && customerName.isNotEmpty && customerName != '-'
+          ? 'machine_id = ? AND (status = "Success" OR status = "Sended") AND customer_name = ?'
+          : 'machine_id = ? AND (status = "Success" OR status = "Sended")';
+      final List<dynamic> whereArgs = customerName != null && customerName.isNotEmpty && customerName != '-'
+          ? [machineId, customerName]
+          : [machineId];
+
+      final rows = await db.query(
+        'machine_usage_history',
+        where: whereClause,
+        whereArgs: whereArgs,
+        orderBy: 'id DESC',
+        limit: 1,
+      );
+
+      if (rows.isNotEmpty) {
+        final id = rows.first['id'] as int;
+        final res = await db.update(
+          'machine_usage_history',
+          {
+            'status': 'Cancelled',
+            'error_message': 'Booking expired atau dibatalkan kasir',
+          },
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+        debugPrint('[DB] Reverted machine_usage_history record id=$id for machineId=$machineId to Cancelled');
+        return res;
+      }
+    } catch (e) {
+      debugPrint('[DB] Error cancelling latest usage for machine $machineId: $e');
+    }
+    return 0;
   }
 
   // Get machine usage history with optional type filter

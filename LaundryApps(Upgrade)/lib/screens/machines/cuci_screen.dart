@@ -73,6 +73,9 @@ class _CuciContentState extends State<CuciContent> {
   // Selected order for assignment
   Map<String, dynamic>? _selectedOrderItem;
 
+  // Active bookings tracking (machineName -> customerName) for automatic rollback on expiration
+  final Map<String, String> _activeBookings = {};
+
   final Color primaryColor = const Color(0xFF4E80EE);
   final Color secondaryColor = const Color(0xFF7CA0F3);
   final Color backgroundColor = const Color(0xFFF8FAFC);
@@ -93,7 +96,50 @@ class _CuciContentState extends State<CuciContent> {
 
   void _onServiceUpdate() {
     if (!mounted) return;
+    _checkExpiredBookings();
     setState(() {});
+  }
+
+  Future<void> _checkExpiredBookings() async {
+    if (_activeBookings.isEmpty) return;
+    final service = MachineStatusService.instance;
+    final entries = Map<String, String>.from(_activeBookings);
+
+    for (final e in entries.entries) {
+      final machineName = e.key;
+      final custName = e.value;
+      final underscoreName = machineName.replaceAll(' ', '_');
+      final mEntry = service.states[underscoreName] ?? service.states[machineName];
+      if (mEntry is Map) {
+        final currentCust = (mEntry['customer_name'] ?? '').toString();
+        final runState = (mEntry['run_state'] ?? 'Idle').toString().toLowerCase();
+        final state = (mEntry['state'] ?? 'Ready').toString().toLowerCase();
+        final isPriority = service.isBookingPriorityActive(machineName) || service.isBookingPriorityActive(underscoreName);
+
+        final bool isRunning = state.contains('running') ||
+            (runState.isNotEmpty &&
+                runState != 'idle' &&
+                runState != 'ready' &&
+                runState != 'standby' &&
+                runState != '-' &&
+                !runState.contains('booking'));
+
+        if (isRunning) {
+          // Machine started running! Safe to clear from tracking.
+          _activeBookings.remove(machineName);
+        } else if (!isPriority && (currentCust.isEmpty || currentCust == '-' || currentCust == 'null')) {
+          // Booking priority expired and backend has cleared customer name!
+          _activeBookings.remove(machineName);
+          final machine = _machines.firstWhere(
+            (m) => m.name.toLowerCase() == machineName.toLowerCase() || m.name.toLowerCase() == underscoreName.toLowerCase(),
+            orElse: () => MachineModel(name: machineName, url: '', key: '', createdAt: DateTime.now()),
+          );
+          await _db.cancelLatestUsageForMachine(machineId: machine.id ?? 0, customerName: custName);
+          await _loadActiveOrders();
+          Globals.showWarningSnackBar('Booking mesin $machineName untuk $custName telah kedaluwarsa. Pesanan dikembalikan ke antrean.');
+        }
+      }
+    }
   }
 
   Future<void> _loadMachines() async {
@@ -1849,7 +1895,7 @@ class _CuciContentState extends State<CuciContent> {
       return;
     }
 
-    // 2. If machine is in 5-minute BOOKING window / Priority Booking -> LOCKED
+    // 2. If machine is in 5-minute BOOKING window / Priority Booking -> Interactive Cancel Option
     final bool isPriorityBooking = service.isBookingPriorityActive(machine.name) ||
         service.isBookingPriorityActive(displayName);
 
@@ -1858,14 +1904,96 @@ class _CuciContentState extends State<CuciContent> {
       final String timeInfo = isPriorityBooking
           ? ' (${service.getBookingPriorityRemainingFormatted(machine.name)} tersisa)'
           : (remainStr.isNotEmpty && remainStr != '--:--' ? ' ($remainStr tersisa)' : '');
-      Globals.showWarningSnackBar(
-        'Mesin $displayName sedang dalam masa Prioritas Booking$timeInfo untuk $customerName. Mesin terkunci selama periode 5 menit untuk persiapan.',
+
+      final bool? cancelBooking = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: Row(
+            children: [
+              const Icon(Icons.timer_outlined, color: Colors.amber, size: 24),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text('Mesin $displayName (Booking)', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Mesin sedang dibooking untuk $customerName$timeInfo.', style: const TextStyle(fontSize: 14)),
+              const SizedBox(height: 8),
+              const Text(
+                'Jika pakaian belum dimasukkan atau terjadi kesalahan pemilihan mesin, Anda dapat membatalkan booking ini sekarang. Pesanan akan otomatis dikembalikan ke antrean cucian aktif.',
+                style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Tutup', style: TextStyle(color: Colors.grey)),
+            ),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(ctx, true),
+              icon: const Icon(Icons.cancel_outlined, size: 16),
+              label: const Text('Batalkan Booking'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFFDC2626),
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              ),
+            ),
+          ],
+        ),
       );
+
+      if (cancelBooking == true) {
+        await _cancelBookingAndRestoreQueue(machine, displayName, customerName);
+      }
       return;
     }
 
     // 3. Otherwise (Machine is RUNNING, DETECTING, COMPLETED, or OCCUPIED after 5 min) -> trigger action dialog
     _showActionDialog(machine, displayName, machineStatus, state, entry);
+  }
+
+  Future<void> _cancelBookingAndRestoreQueue(
+    MachineModel machine,
+    String displayName,
+    String customerName,
+  ) async {
+    final service = MachineStatusService.instance;
+    final int machineId = machine.id ?? 0;
+
+    service.setActivating(machineId, true);
+    service.clearBookingPriority(machine.name);
+    service.clearBookingPriority(displayName);
+
+    service.updateMachineStatusOptimistic(
+      machine.name,
+      status: 'ready',
+      customerName: '',
+      customerPhone: '',
+      state: 'Ready',
+      runState: 'Idle',
+    );
+
+    final String targetEntity = machine.name.isNotEmpty ? machine.name : displayName;
+    try {
+      await service.stopMachineMonitoring(entityId: targetEntity);
+      await _db.cancelLatestUsageForMachine(machineId: machineId, customerName: customerName);
+      _activeBookings.remove(machine.name);
+      _activeBookings.remove(displayName);
+      await _loadActiveOrders();
+      Globals.showSuccessSnackBar('Booking mesin $displayName berhasil dibatalkan. Pesanan $customerName telah dikembalikan ke antrean.');
+    } catch (e) {
+      Globals.showErrorSnackBar('Gagal membatalkan booking: $e');
+    } finally {
+      service.setActivating(machineId, false);
+      if (mounted) setState(() {});
+    }
   }
 
   Future<void> _showActionDialog(
@@ -2917,10 +3045,13 @@ class _CuciContentState extends State<CuciContent> {
     }
 
     // 2. Fire-and-forget the API call in the background (5-minute booking window)
+    final custDisplayName = name.isNotEmpty ? name : 'Pelanggan';
+    _activeBookings[machine.name] = custDisplayName;
+    _activeBookings[machine.name.replaceAll(' ', '_')] = custDisplayName;
     service.setBookingPriority(machine.name, durationSeconds: 300);
     service.startMachineMonitoring(
       entityId: machine.name,
-      customerName: name.isNotEmpty ? name : 'Pelanggan',
+      customerName: custDisplayName,
       customerPhone: phone.isNotEmpty ? phone : null,
       orderId: order?.id,
       durationMinutes: 5,
