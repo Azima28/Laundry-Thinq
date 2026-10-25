@@ -10,7 +10,13 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['torch', 'torchaudio', 'torchvision', 'tensorflow', 'scipy', 'matplotlib', 'pandas', 'numpy', 'PIL', 'tkinter', '_tkinter', 'IPython', 'pygments', 'lxml', 'zmq', 'pytest'],
+    excludes=[
+        'torch', 'torchvision', 'transformers', 'datasets', 'spacy',
+        'scipy', 'matplotlib', 'pandas', 'IPython', 'pytest', 'py',
+        'openpyxl', 'PIL', 'Pillow', 'numba', 'llvmlite', 'pyarrow',
+        'fsspec', 'botocore', 'boto3', 'sentry_sdk', 'bitsandbytes',
+        'thinc', 'tkinter', '_tkinter', 'google', 'grpc'
+    ],
     noarchive=False,
     optimize=0,
 )

@@ -13,6 +13,7 @@ import '../../services/machine_status_service.dart';
 import '../../utils/currency_format.dart';
 import '../../utils/style_constants.dart';
 import '../../utils/globals.dart';
+import '../../utils/wa_receipt_helper.dart';
 import 'receipt_screen.dart';
 
 class PesanGosokPage extends StatefulWidget {
@@ -1225,45 +1226,27 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
     final d = finalOrder.orderDate;
     final dateStr = '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
 
-    String statusBayar = 'BELUM LUNAS';
-    if (finalOrder.isPaid || paidAmount >= finalOrder.totalAmount) {
-      statusBayar = 'LUNAS';
-    } else if (paidAmount > 0) {
-      statusBayar = 'BELUM LUNAS (Telah Dibayar DP: ${formatRp(paidAmount)})';
-    }
-
     final prefs = await SharedPreferences.getInstance();
     final bizName = prefs.getString('biz_name')?.trim();
     final displayBizName = (bizName != null && bizName.isNotEmpty) ? bizName : 'Smart Laundry';
 
-    final buffer = StringBuffer();
-    buffer.writeln("=========================");
-    buffer.writeln("   *${displayBizName.toUpperCase()}*");
-    buffer.writeln("=========================");
-    buffer.writeln("Halo Kak *$name*, berikut adalah rincian nota setrika Kakak:\n");
-    buffer.writeln("*Nota #$orderId* - _($dateStr)_");
-    buffer.writeln("---------------------------------");
-    buffer.writeln("*DETAIL LAYANAN:*");
-
-    for (var item in finalOrder.items) {
-      buffer.writeln("- *${item.itemName}* -> *${formatRp(item.price)}*");
-      if (item.note != null && item.note!.trim().isNotEmpty) {
-        buffer.writeln("  _Catatan: ${item.note!.trim()}_");
-      }
-    }
-
-    buffer.writeln("---------------------------------");
-    buffer.writeln("*TOTAL TAGIHAN:* *${formatRp(finalOrder.totalAmount)}*");
-    buffer.writeln("*STATUS PEMBAYARAN:* *$statusBayar*");
-    buffer.writeln("---------------------------------");
-    buffer.writeln("*INFORMASI:* Kakak akan menerima pesan WhatsApp otomatis setelah proses penyetrikaan selesai dilakukan dan pakaian siap diambil.");
-    buffer.writeln("=========================");
-    buffer.writeln("Terima kasih telah mempercayakan pakaian Kakak kepada kami.");
+    final template = WaReceiptHelper.getActiveTemplate(prefs);
+    final message = WaReceiptHelper.formatReceiptMessage(
+      template: template,
+      storeName: displayBizName,
+      customerName: name,
+      orderId: orderId,
+      orderDateFormatted: dateStr,
+      items: finalOrder.items,
+      totalAmount: finalOrder.totalAmount,
+      paidAmount: paidAmount,
+      isPaid: finalOrder.isPaid,
+    );
 
     try {
       await MachineStatusService.instance.sendCustomWa(
         phone: phone,
-        message: buffer.toString(),
+        message: message,
       );
     } catch (_) {}
   }

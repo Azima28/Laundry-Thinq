@@ -437,6 +437,23 @@ class MachineStatusService {
     }
   }
 
+  /// v2: Logout and clear WhatsApp Web credentials
+  Future<Map<String, dynamic>> logoutWhatsApp() async {
+    try {
+      final cleanBase = _dashboardUrl.endsWith('/') ? _dashboardUrl.substring(0, _dashboardUrl.length - 1) : _dashboardUrl;
+      final uri = Uri.parse('$cleanBase/api/wa/logout');
+      final resp = await http.post(uri).timeout(const Duration(seconds: 15));
+      final data = _safeJsonDecode(resp.body, statusCode: resp.statusCode);
+      if (resp.statusCode == 200 && data['success'] == true) {
+        return {'success': true, 'message': data['message'] ?? 'Akun WhatsApp berhasil dikeluarkan dan sesi telah dibersihkan.'};
+      } else {
+        return {'success': false, 'message': data['error'] ?? 'Gagal logout: HTTP ${resp.statusCode}'};
+      }
+    } catch (e) {
+      return {'success': false, 'message': _formatFriendlyError(e)};
+    }
+  }
+
   int _consecutiveConnectivityFailures = 0;
 
   /// v2: Fetch connectivity status from Python server

@@ -10,7 +10,7 @@ import '../../services/machine_status_service.dart';
 import '../../utils/currency_format.dart';
 import '../../utils/style_constants.dart';
 import '../../utils/globals.dart';
-import '../../utils/tub_note_helper.dart';
+import '../../utils/wa_receipt_helper.dart';
 
 class ReceiptScreen extends StatefulWidget {
   final Order order;
@@ -169,75 +169,24 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
       final d = widget.order.orderDate;
       final dateStr = '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
 
-      String statusBayar = 'BELUM LUNAS';
-      if (widget.order.isPaid || widget.paidAmount >= widget.order.totalAmount) {
-        statusBayar = 'LUNAS';
-      } else if (widget.paidAmount > 0) {
-        statusBayar = 'BELUM LUNAS (Telah Dibayar DP: ${formatRp(widget.paidAmount)})';
-      }
-
       final prefs = await SharedPreferences.getInstance();
-      final rawHeader = prefs.getString('wa_nota_digital_header_template');
-      final rawFooter = prefs.getString('wa_nota_digital_footer_template');
-
-      final headerMsg = (rawHeader != null && rawHeader.trim().isNotEmpty)
-          ? rawHeader
-              .replaceAll('{name}', name)
-              .replaceAll('{nama}', name)
-              .replaceAll('{nota}', '#$orderId')
-              .replaceAll('{order_id}', '#$orderId')
-              .replaceAll('{toko}', _bizName)
-              .replaceAll('{laundry}', _bizName)
-              .replaceAll('{store_name}', _bizName)
-          : "Halo Kak *$name*, berikut adalah rincian pesanan cuci Kakak:\n";
-
-      final footerMsg = (rawFooter != null && rawFooter.trim().isNotEmpty)
-          ? rawFooter
-              .replaceAll('{name}', name)
-              .replaceAll('{nama}', name)
-              .replaceAll('{nota}', '#$orderId')
-              .replaceAll('{order_id}', '#$orderId')
-              .replaceAll('{toko}', _bizName)
-              .replaceAll('{laundry}', _bizName)
-              .replaceAll('{store_name}', _bizName)
-          : "*INFORMASI:* Kakak akan menerima pesan WhatsApp otomatis ketika proses pencucian dimulai dan setelah selesai/siap diambil.\n=========================\nTerima kasih telah mempercayakan pakaian Kakak kepada kami.";
-
-      final buffer = StringBuffer();
-      buffer.writeln("=========================");
-      buffer.writeln("   *$_bizName*");
-      buffer.writeln("=========================");
-      buffer.writeln(headerMsg);
-      buffer.writeln("*Nota #$orderId* - _($dateStr)_");
-      buffer.writeln("---------------------------------");
-      buffer.writeln("*DETAIL LAYANAN:*");
-
-      for (var item in widget.order.items) {
-        if (item.price == 0) {
-          buffer.writeln("- *${item.itemName}* -> *Rp 0 (Gratis)*");
-        } else if (item.quantity == 1) {
-          buffer.writeln("- *${item.itemName}* -> *${formatRp(item.price)}*");
-        } else {
-          buffer.writeln("- *${item.itemName}* -> *${item.quantity} x ${formatRp(item.price)}* = *${formatRp(item.price * item.quantity)}*");
-        }
-        final cleanNote = TubNoteHelper.cleanCustomerNote(item.note);
-        if (cleanNote.isNotEmpty) {
-          buffer.writeln("  _Catatan: ${cleanNote}_");
-        }
-      }
-
-      buffer.writeln("---------------------------------");
-      buffer.writeln("*TOTAL TAGIHAN:* *${formatRp(widget.order.totalAmount)}*");
-      buffer.writeln("*STATUS PEMBAYARAN:* *$statusBayar*");
-      if (_customerKuponStr.isNotEmpty) {
-        buffer.writeln("---------------------------------");
-        buffer.writeln("*Kupon Cuci:* *$_customerKuponStr*");
-      }
-      buffer.writeln("---------------------------------");
-      buffer.writeln(footerMsg);
+      final template = WaReceiptHelper.getActiveTemplate(prefs);
+      final message = WaReceiptHelper.formatReceiptMessage(
+        template: template,
+        storeName: _bizName,
+        customerName: name,
+        orderId: orderId,
+        orderDateFormatted: dateStr,
+        items: widget.order.items,
+        totalAmount: widget.order.totalAmount,
+        paidAmount: widget.paidAmount,
+        isPaid: widget.order.isPaid,
+        customerKuponStr: _customerKuponStr.isNotEmpty ? _customerKuponStr : null,
+      );
 
       final res = await MachineStatusService.instance.sendCustomWa(
         phone: phone,
-        message: buffer.toString(),
+        message: message,
       );
 
       if (mounted) {

@@ -95,7 +95,7 @@ def machines_json():
         db_machines = []
 
     for m in db_machines:
-        sensor = m.get("name").replace(' ', '_')
+        sensor = (m.get("name") or "").replace(' ', '_')
         url = m.get("url", "-")
         key = m.get("key", "cuci")
         is_manual = (url == "-")
@@ -658,6 +658,18 @@ def api_wa_open_gui():
         return Response(resp.text, mimetype='application/json'), resp.status_code
     except Exception as e:
         return jsonify({"error": f"WhatsApp service belum siap: {str(e)}"}), 503
+
+
+@app.route('/api/wa/logout', methods=['GET', 'POST'])
+@api_app.route('/api/wa/logout', methods=['GET', 'POST'])
+def api_wa_logout():
+    """Proxy to WhatsApp Node.js service to logout and clear session credentials."""
+    try:
+        res = wa_bridge.logout_wa()
+        status_code = 200 if res.get('success', False) else 500
+        return jsonify(res), status_code
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
 
 
 @app.route('/api/wa/qr')
@@ -2033,10 +2045,10 @@ def api_tuya_settings():
     if request.method == 'POST':
         try:
             data = request.get_json() or {}
-            access_id = data.get("access_id", "").strip()
-            access_secret = data.get("access_secret", "").strip()
-            app_uid = data.get("app_uid", "").strip()
-            endpoint = data.get("endpoint", "https://openapi.tuyaus.com").strip()
+            access_id = (data.get("access_id") or "").strip()
+            access_secret = (data.get("access_secret") or "").strip()
+            app_uid = (data.get("app_uid") or "").strip()
+            endpoint = (data.get("endpoint") or "https://openapi.tuyaus.com").strip()
 
             # Save into config.json
             config = lg_manager.load_lg_config()

@@ -57,7 +57,7 @@ try {
 }
 
 function hasSavedSession() {
-    return fs.existsSync(FLAG_PATH) || fs.existsSync(path.join(AUTH_DATA_PATH, 'session'));
+    return fs.existsSync(FLAG_PATH);
 }
 
 function markAuthenticated(auth) {
@@ -69,11 +69,65 @@ function markAuthenticated(auth) {
             }
             fs.writeFileSync(FLAG_PATH, 'true');
         } else if (fs.existsSync(FLAG_PATH)) {
-            fs.unlinkSync(FLAG_PATH);
+            try { fs.unlinkSync(FLAG_PATH); } catch (_) {}
         }
     } catch (e) {
         console.error('[WA] Error updating auth flag:', e.message);
     }
+}
+
+async function clearSessionData() {
+    console.log('[WA] Purging WhatsApp session files...');
+    markAuthenticated(false);
+    isReady = false;
+    isInitializing = false;
+    clientInfo = null;
+    currentQR = null;
+    cdpSession = null;
+    cdpWindowId = null;
+
+    // Remove session directory in AppData
+    const sessionDir = path.join(AUTH_DATA_PATH, 'session');
+    try {
+        if (fs.existsSync(sessionDir)) {
+            fs.rmSync(sessionDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 300 });
+            console.log('[WA] Sesi di AppData/wa_auth/session berhasil dibersihkan.');
+        }
+    } catch (e) {
+        console.error('[WA] Notice cleaning session dir:', e.message);
+    }
+
+    // Remove legacy session directory if any
+    const legacyDir = path.join(__dirname, '.wwebjs_auth');
+    try {
+        if (fs.existsSync(legacyDir)) {
+            fs.rmSync(legacyDir, { recursive: true, force: true });
+        }
+    } catch (_) {}
+}
+
+async function executeLogout() {
+    console.log('[WA] Executing logout and session cleanup...');
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+    isIntentionalDestroy = true;
+    if (client) {
+        try {
+            if (isReady) {
+                await client.logout().catch(() => {});
+            }
+        } catch (_) {}
+        try {
+            await client.destroy().catch(() => {});
+        } catch (_) {}
+        client = null;
+    }
+    await clearSessionData();
+    isIntentionalDestroy = false;
+    reconnectFailures = 0;
+    return true;
 }
 
 // Track service start time to filter out stale/historical messages on relog
@@ -436,6 +490,7 @@ function bindClientEvents(c) {
 let shouldShowWindowOnReady = false;
 let isIntentionalDestroy = false;
 let reconnectTimer = null;
+let reconnectFailures = 0;
 
 async function initializeClient(options = {}) {
     if (options.showWindow !== undefined) {
@@ -491,18 +546,23 @@ async function initializeClient(options = {}) {
                 cdpSession = null;
                 cdpWindowId = null;
 
-                // If this disconnect was intentional (client.destroy), do not trigger auto-reconnect
+                // If this disconnect was intentional (client.destroy / logout), do not trigger auto-reconnect
                 if (isIntentionalDestroy || isDestroying) return;
 
-                // Debounced single auto-reconnect in background after 3 seconds
-                if (!reconnectTimer && hasSavedSession()) {
-                    console.log('[WA] Auto-reconnecting WhatsApp client in background in 3s...');
-                    reconnectTimer = setTimeout(() => {
-                        reconnectTimer = null;
-                        if (!isReady && !isInitializing && hasSavedSession()) {
-                            initializeClient({ showWindow: false });
-                        }
-                    }, 3000);
+                // Only reconnect if a valid authenticated session flag exists
+                if (hasSavedSession() && reconnectFailures < 3) {
+                    reconnectFailures++;
+                    if (!reconnectTimer) {
+                        console.log(`[WA] Re-launching Chromium in background in 3s (attempt ${reconnectFailures}/3)...`);
+                        reconnectTimer = setTimeout(() => {
+                            reconnectTimer = null;
+                            if (!isReady && !isInitializing && hasSavedSession()) {
+                                initializeClient({ showWindow: false });
+                            }
+                        }, 3000);
+                    }
+                } else {
+                    console.log('[WA] Skip browser auto-reconnect: no valid auth flag or max retries reached.');
                 }
             });
         }
@@ -513,6 +573,14 @@ async function initializeClient(options = {}) {
                 await client.pupPage.exposeFunction('onNodeWindowCloseRequested', () => {
                     console.log('[WA GUI] Close / hide button clicked. Hiding window to background...');
                     hideWhatsAppWindow();
+                });
+            } catch (_) {}
+
+            // Expose onNodeLogoutRequested so in-page logout button can purge session
+            try {
+                await client.pupPage.exposeFunction('onNodeLogoutRequested', async () => {
+                    console.log('[WA GUI] In-page logout requested. Purging session...');
+                    await executeLogout();
                 });
             } catch (_) {}
 
@@ -545,19 +613,34 @@ async function initializeClient(options = {}) {
                         const bar = document.createElement('div');
                         bar.id = 'smart-laundry-hide-bar';
                         bar.style.cssText = 'position:fixed;top:0;left:0;right:0;height:38px;background:linear-gradient(90deg,#0f766e,#0d9488);color:white;display:flex;align-items:center;justify-content:space-between;padding:0 16px;font-family:Segoe UI,Helvetica,Arial,sans-serif;font-size:13px;font-weight:500;z-index:9999999;box-shadow:0 2px 8px rgba(0,0,0,0.25);';
-                        bar.innerHTML = '<div style="display:flex;align-items:center;gap:8px;"><span style="font-size:16px;">🧺</span><span><b>Smart Laundry</b> — <span style="opacity:0.9;">Layanan WhatsApp Aktif</span></span></div><button id="smart-laundry-hide-btn" style="background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.4);color:white;padding:4px 14px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;transition:background 0.2s;"><span>✕</span> Tutup / Sembunyikan Jendela</button>';
+                        bar.innerHTML = '<div style="display:flex;align-items:center;gap:8px;"><span style="font-size:16px;">🧺</span><span><b>Smart Laundry</b> — <span style="opacity:0.9;">Layanan WhatsApp Aktif</span></span></div><div style="display:flex;align-items:center;gap:8px;"><button id="smart-laundry-logout-btn" style="background:rgba(239,68,68,0.25);border:1px solid rgba(239,68,68,0.6);color:white;padding:4px 12px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:4px;transition:background 0.2s;"><span>🚪</span> Logout</button><button id="smart-laundry-hide-btn" style="background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.4);color:white;padding:4px 14px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;transition:background 0.2s;"><span>✕</span> Tutup / Sembunyikan</button></div>';
                         document.body.prepend(bar);
                         document.body.style.paddingTop = '38px';
 
-                        const btn = document.getElementById('smart-laundry-hide-btn');
-                        if (btn) {
-                            btn.onmouseover = () => { btn.style.background = 'rgba(239,68,68,0.85)'; };
-                            btn.onmouseout = () => { btn.style.background = 'rgba(255,255,255,0.2)'; };
-                            btn.addEventListener('click', (e) => {
+                        const hideBtn = document.getElementById('smart-laundry-hide-btn');
+                        if (hideBtn) {
+                            hideBtn.onmouseover = () => { hideBtn.style.background = 'rgba(255,255,255,0.35)'; };
+                            hideBtn.onmouseout = () => { hideBtn.style.background = 'rgba(255,255,255,0.2)'; };
+                            hideBtn.addEventListener('click', (e) => {
                                 e.preventDefault();
                                 e.stopPropagation();
                                 if (window.onNodeWindowCloseRequested) {
                                     window.onNodeWindowCloseRequested();
+                                }
+                            });
+                        }
+
+                        const logoutBtn = document.getElementById('smart-laundry-logout-btn');
+                        if (logoutBtn) {
+                            logoutBtn.onmouseover = () => { logoutBtn.style.background = 'rgba(239,68,68,0.85)'; };
+                            logoutBtn.onmouseout = () => { logoutBtn.style.background = 'rgba(239,68,68,0.25)'; };
+                            logoutBtn.addEventListener('click', (e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (confirm('Apakah Anda yakin ingin mengeluarkan akun WhatsApp ini dari sistem?')) {
+                                    if (window.onNodeLogoutRequested) {
+                                        window.onNodeLogoutRequested();
+                                    }
                                 }
                             });
                         }
@@ -1399,14 +1482,16 @@ function onAuthenticated() {
     markAuthenticated(true);
 }
 
-function onAuthFailure(msg) {
-    console.error('[WA] Authentication failed:', msg);
-    isReady = false;
-    isInitializing = false;
-    markAuthenticated(false);
+async function onAuthFailure(msg) {
+    console.error('[WA] Authentication failed / session expired:', msg);
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+    await clearSessionData();
 }
 
-function onDisconnected(reason) {
+async function onDisconnected(reason) {
     console.log('[WA] Disconnected:', reason);
     isReady = false;
     isInitializing = false;
@@ -1414,21 +1499,34 @@ function onDisconnected(reason) {
     currentQR = null;
     cdpSession = null;
     cdpWindowId = null;
-    if (reason === 'LOGOUT') {
-        markAuthenticated(false);
+
+    // If logged out from phone / device or session terminated, immediately purge stale session!
+    if (reason === 'LOGOUT' || reason === 'NAVIGATION') {
+        console.log('[WA] User logged out from device or session terminated. Purging session files...');
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+        await clearSessionData();
+        return; // Do NOT auto-reconnect with stale session!
     }
 
     if (isIntentionalDestroy || isDestroying) return;
 
-    // Auto-reconnect in background after 3 seconds so service stays alive
-    if (!reconnectTimer && (hasSavedSession() || (Date.now() - lastRequestTime < 60000))) {
-        console.log('[WA] Attempting to reconnect WhatsApp client in background in 3s...');
-        reconnectTimer = setTimeout(() => {
-            reconnectTimer = null;
-            if (!isReady && !isInitializing && hasSavedSession()) {
-                initializeClient({ showWindow: false });
-            }
-        }, 3000);
+    // For transient disconnects, only reconnect if there is a valid authenticated flag
+    if (hasSavedSession() && reconnectFailures < 3) {
+        reconnectFailures++;
+        if (!reconnectTimer) {
+            console.log(`[WA] Attempting transient reconnect in background (attempt ${reconnectFailures}/3)...`);
+            reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                if (!isReady && !isInitializing && hasSavedSession()) {
+                    initializeClient({ showWindow: false });
+                }
+            }, 3000);
+        }
+    } else {
+        console.log('[WA] Auto-reconnect skipped (no valid auth flag or max retries reached).');
     }
 }
 
@@ -1459,6 +1557,25 @@ app.get('/open-gui', (req, res) => {
             await initializeClient({ showWindow: true });
         }
     })();
+});
+
+/**
+ * POST /logout and GET /logout
+ * Disconnects WhatsApp, purges expired session files, and resets client to clean state
+ */
+app.all('/logout', async (req, res) => {
+    lastRequestTime = Date.now();
+    console.log('[WA API] Permintaan logout & bersihkan sesi diterima.');
+    try {
+        await executeLogout();
+        res.json({
+            success: true,
+            message: 'Akun WhatsApp berhasil dikeluarkan dan seluruh data sesi lama telah dibersihkan.'
+        });
+    } catch (e) {
+        console.error('[WA API] Error during logout:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
 });
 
 /**
@@ -1747,11 +1864,11 @@ app.get('/debug-contact', async (req, res) => {
 
 // Periodic background check to keep saved session connected
 setInterval(() => {
-    if (hasSavedSession() && !isReady && !isInitializing && currentQR === null && !isDestroying) {
+    if (hasSavedSession() && !isReady && !isInitializing && currentQR === null && !isDestroying && reconnectFailures < 3) {
         console.log('[WA] Saved session detected but client not running. Initializing in background...');
         initializeClient();
     }
-}, 15000);
+}, 30000);
 
 // --- Start Server ---
 app.listen(PORT, '127.0.0.1', () => {

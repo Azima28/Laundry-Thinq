@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../services/machine_status_service.dart';
+import '../../utils/wa_receipt_helper.dart';
 
 class WaSettingsScreen extends StatefulWidget {
   const WaSettingsScreen({Key? key}) : super(key: key);
@@ -17,6 +18,7 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
   
   bool _isLoading = true;
   bool _connected = false;
+  bool _isLoggingOut = false;
   String? _phone;
   String? _pushname;
   String? _qrCodeBase64;
@@ -67,7 +69,8 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
   final TextEditingController _pelangganSelesaiController = TextEditingController();
   final TextEditingController _pelangganProsesController = TextEditingController();
 
-  // Digital Receipt / Nota Message Controllers
+  // Digital Receipt / Nota Message Controllers (Full Structural Customization)
+  final TextEditingController _notaFullController = TextEditingController();
   final TextEditingController _notaHeaderController = TextEditingController();
   final TextEditingController _notaFooterController = TextEditingController();
 
@@ -97,6 +100,7 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
     _pelangganDiambilController.text = defaultPelangganDiambil;
     _pelangganSelesaiController.text = defaultPelangganSelesai;
     _pelangganProsesController.text = defaultPelangganProses;
+    _notaFullController.text = WaReceiptHelper.defaultFullTemplate;
     _notaHeaderController.text = defaultNotaHeader;
     _notaFooterController.text = defaultNotaFooter;
 
@@ -106,6 +110,7 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
     _pelangganDiambilController.addListener(_onTemplateChanged);
     _pelangganSelesaiController.addListener(_onTemplateChanged);
     _pelangganProsesController.addListener(_onTemplateChanged);
+    _notaFullController.addListener(_onTemplateChanged);
     _notaHeaderController.addListener(_onTemplateChanged);
     _notaFooterController.addListener(_onTemplateChanged);
     _chatbotWelcomeController.addListener(_onTemplateChanged);
@@ -191,6 +196,7 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
     _pelangganDiambilController.removeListener(_onTemplateChanged);
     _pelangganSelesaiController.removeListener(_onTemplateChanged);
     _pelangganProsesController.removeListener(_onTemplateChanged);
+    _notaFullController.removeListener(_onTemplateChanged);
     _notaHeaderController.removeListener(_onTemplateChanged);
     _notaFooterController.removeListener(_onTemplateChanged);
     _chatbotWelcomeController.removeListener(_onTemplateChanged);
@@ -203,6 +209,7 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
     _pelangganDiambilController.dispose();
     _pelangganSelesaiController.dispose();
     _pelangganProsesController.dispose();
+    _notaFullController.dispose();
     _notaHeaderController.dispose();
     _notaFooterController.dispose();
     _chatbotWelcomeController.dispose();
@@ -250,6 +257,86 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
     }
   }
 
+  Future<void> _handleLogoutWa() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFEF2F2),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: const Icon(Icons.logout_rounded, color: Color(0xFFEF4444), size: 24),
+            ),
+            const SizedBox(width: 12),
+            const Text(
+              'Putuskan Akun WhatsApp?',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+          ],
+        ),
+        content: Text(
+          _connected
+              ? 'Apakah Anda yakin ingin mengeluarkan akun WhatsApp ini dari sistem? Sesi login lama akan dibersihkan dan Anda dapat memindai (scan) QR code nomor baru.'
+              : 'Sistem akan membersihkan semua data sesi kadaluarsa di komputer dan mereset WhatsApp client agar siap scan QR code baru.',
+          style: const TextStyle(fontSize: 13, color: Color(0xFF475569), height: 1.4),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Batal', style: TextStyle(color: Color(0xFF64748B), fontWeight: FontWeight.w600)),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFEF4444),
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+            ),
+            child: const Text('Ya, Putuskan & Bersihkan', style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _isLoggingOut = true);
+    try {
+      final res = await _statusService.logoutWhatsApp();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(res['message'] ?? 'Sesi WhatsApp berhasil dibersihkan.'),
+            backgroundColor: res['success'] == true ? const Color(0xFF10B981) : Colors.red,
+          ),
+        );
+        setState(() {
+          _connected = false;
+          _phone = null;
+          _pushname = null;
+          _qrCodeBase64 = null;
+          _qrMessage = 'Memuat QR Code baru...';
+        });
+        await _loadWaStatus();
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isLoggingOut = false);
+      }
+    }
+  }
+
   Future<void> _loadTemplates() async {
     String getVal(String? val, String def) {
       if (val != null && val.trim().isNotEmpty) return val;
@@ -267,6 +354,7 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
       _pelangganDiambilController.text = getVal(prefs.getString('wa_pelanggan_diambil_template'), defaultPelangganDiambil);
       _pelangganSelesaiController.text = getVal(prefs.getString('wa_pelanggan_selesai_template'), defaultPelangganSelesai);
       _pelangganProsesController.text = getVal(prefs.getString('wa_pelanggan_proses_template'), defaultPelangganProses);
+      _notaFullController.text = getVal(prefs.getString('wa_nota_digital_full_template'), WaReceiptHelper.getActiveTemplate(prefs));
       _notaHeaderController.text = getVal(prefs.getString('wa_nota_digital_header_template'), defaultNotaHeader);
       _notaFooterController.text = getVal(prefs.getString('wa_nota_digital_footer_template'), defaultNotaFooter);
 
@@ -283,6 +371,7 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
           _pelangganDiambilController.text = getVal(templates['pelanggan_diambil'], _pelangganDiambilController.text);
           _pelangganSelesaiController.text = getVal(templates['pelanggan_selesai'], _pelangganSelesaiController.text);
           _pelangganProsesController.text = getVal(templates['pelanggan_proses'], _pelangganProsesController.text);
+          _notaFullController.text = getVal(templates['nota_digital_full'], _notaFullController.text);
           _notaHeaderController.text = getVal(templates['nota_digital_header'], _notaHeaderController.text);
           _notaFooterController.text = getVal(templates['nota_digital_footer'], _notaFooterController.text);
         }
@@ -319,6 +408,7 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
             'pelanggan_diambil': _pelangganDiambilController.text,
             'pelanggan_selesai': _pelangganSelesaiController.text,
             'pelanggan_proses': _pelangganProsesController.text,
+            'nota_digital_full': _notaFullController.text,
             'nota_digital_header': _notaHeaderController.text,
             'nota_digital_footer': _notaFooterController.text,
           },
@@ -341,6 +431,7 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
         await prefs.setString('wa_pelanggan_diambil_template', _pelangganDiambilController.text);
         await prefs.setString('wa_pelanggan_selesai_template', _pelangganSelesaiController.text);
         await prefs.setString('wa_pelanggan_proses_template', _pelangganProsesController.text);
+        await prefs.setString('wa_nota_digital_full_template', _notaFullController.text);
         await prefs.setString('wa_nota_digital_header_template', _notaHeaderController.text);
         await prefs.setString('wa_nota_digital_footer_template', _notaFooterController.text);
         await prefs.setBool('wa_chatbot_enabled', _chatbotEnabled);
@@ -514,26 +605,53 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
                                 ],
                               ),
                               const SizedBox(height: 14),
-                              ElevatedButton.icon(
-                                onPressed: () async {
-                                  final res = await _statusService.openWhatsAppWebGUI();
-                                  if (mounted) {
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      SnackBar(
-                                        content: Text(res['message'] ?? 'Membuka jendela WhatsApp Web...'),
-                                        backgroundColor: res['success'] == true ? const Color(0xFF10B981) : Colors.red,
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: ElevatedButton.icon(
+                                      onPressed: () async {
+                                        final res = await _statusService.openWhatsAppWebGUI();
+                                        if (mounted) {
+                                          ScaffoldMessenger.of(context).showSnackBar(
+                                            SnackBar(
+                                              content: Text(res['message'] ?? 'Membuka jendela WhatsApp Web...'),
+                                              backgroundColor: res['success'] == true ? const Color(0xFF10B981) : Colors.red,
+                                            ),
+                                          );
+                                        }
+                                      },
+                                      icon: const Icon(Icons.open_in_new_rounded, color: Colors.white, size: 15),
+                                      label: const Text('Buka WhatsApp Web', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12)),
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: const Color(0xFF10B981),
+                                        minimumSize: const Size.fromHeight(38),
+                                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                        elevation: 0,
                                       ),
-                                    );
-                                  }
-                                },
-                                icon: const Icon(Icons.open_in_new_rounded, color: Colors.white, size: 16),
-                                label: const Text('Buka Jendela WhatsApp Web', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12.5)),
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: const Color(0xFF10B981),
-                                  minimumSize: const Size.fromHeight(38),
-                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                                  elevation: 0,
-                                ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: OutlinedButton.icon(
+                                      onPressed: _isLoggingOut ? null : _handleLogoutWa,
+                                      icon: _isLoggingOut
+                                          ? const SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFFEF4444)))
+                                          : const Icon(Icons.logout_rounded, color: Color(0xFFEF4444), size: 15),
+                                      label: Text(
+                                        _isLoggingOut
+                                            ? 'Memproses...'
+                                            : (_connected ? 'Putuskan (Logout)' : 'Bersihkan Sesi'),
+                                        style: const TextStyle(color: Color(0xFFEF4444), fontWeight: FontWeight.bold, fontSize: 12),
+                                      ),
+                                      style: OutlinedButton.styleFrom(
+                                        side: const BorderSide(color: Color(0xFFFCA5A5)),
+                                        backgroundColor: Colors.white,
+                                        minimumSize: const Size.fromHeight(38),
+                                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ],
                           ),
@@ -967,7 +1085,7 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
                           ),
                           const SizedBox(height: 8),
 
-                          // Seksi 2: Struk & Nota Digital WA
+                          // Seksi 2: Struk & Nota Digital WA (Full Structure Customization)
                           Container(
                             padding: const EdgeInsets.all(16),
                             margin: const EdgeInsets.only(bottom: 20, top: 8),
@@ -984,36 +1102,36 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
                                     Icon(Icons.receipt_long_rounded, size: 20, color: Color(0xFF4E80EE)),
                                     SizedBox(width: 8),
                                     Text(
-                                      'Format Struk & Nota Digital WhatsApp',
+                                      'Format Struktur Nota Digital WhatsApp (Full Custom)',
                                       style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
                                     ),
                                   ],
                                 ),
                                 SizedBox(height: 4),
                                 Text(
-                                  'Atur kalimat pengantar dan penutup saat kasir mengirimkan nota transaksi digital WhatsApp ke nomor pelanggan.',
+                                  'Atur keseluruhan susunan nota sesuka Anda: garis pembatas (= atau -), emoji, urutan, atau hapus garis jika tidak diperlukan. Klik tag untuk menyisipkan variabel dinamis.',
                                   style: TextStyle(fontSize: 12, color: Color(0xFF64748B), height: 1.4),
                                 ),
                               ],
                             ),
                           ),
                           _templateField(
-                            label: '4. Teks Pengantar / Header Struk WA',
-                            controller: _notaHeaderController,
-                            defaultVal: defaultNotaHeader,
+                            label: '4. Format Keseluruhan Nota / Struk WA',
+                            controller: _notaFullController,
+                            defaultVal: WaReceiptHelper.defaultFullTemplate,
                             previewMode: 'nota_digital',
-                            maxLines: 2,
-                            subtitle: 'Kalimat pembuka sebelum rincian item layanan dan daftar harga nota.',
-                            tags: const ['{name}', '{toko}', '{nota}'],
-                          ),
-                          _templateField(
-                            label: '5. Catatan Kaki / Footer Struk WA',
-                            controller: _notaFooterController,
-                            defaultVal: defaultNotaFooter,
-                            previewMode: 'nota_digital',
-                            maxLines: 3,
-                            subtitle: 'Informasi dan ucapan terima kasih di bagian bawah rincian nota.',
-                            tags: const ['{name}', '{toko}', '{nota}'],
+                            maxLines: 15,
+                            subtitle: 'Ubah teks, tata letak, emoji, atau garis pembatas sesuai keinginan. Tag seperti {detail_layanan} dan {total_tagihan} akan otomatis terisi data transaksi asli.',
+                            tags: const [
+                              '{toko}',
+                              '{name}',
+                              '{nota}',
+                              '{tanggal}',
+                              '{detail_layanan}',
+                              '{total_tagihan}',
+                              '{status_bayar}',
+                              '{kupon_cuci}',
+                            ],
                           ),
                           const SizedBox(height: 12),
                         ],
@@ -1533,34 +1651,16 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
   }
 
   Widget _buildNotaDigitalCanvas() {
-    final header = _replaceTags(
-      _notaHeaderController.text.isNotEmpty ? _notaHeaderController.text : defaultNotaHeader,
-    );
-    final footer = _replaceTags(
-      _notaFooterController.text.isNotEmpty ? _notaFooterController.text : defaultNotaFooter,
-    );
     final store = _bizName.isNotEmpty ? _bizName : 'Smart Laundry';
+    final template = _notaFullController.text.isNotEmpty
+        ? _notaFullController.text
+        : WaReceiptHelper.defaultFullTemplate;
+    final message = WaReceiptHelper.formatSampleReceipt(
+      template: template,
+      storeName: store,
+    );
 
-    final buffer = StringBuffer();
-    buffer.writeln("=========================");
-    buffer.writeln("   *$store*");
-    buffer.writeln("=========================");
-    buffer.writeln("$header\n");
-    buffer.writeln("*Nota #1042* - _(18/09/2026)_");
-    buffer.writeln("---------------------------------");
-    buffer.writeln("*DETAIL LAYANAN:*");
-    buffer.writeln("- *Cuci Kiloan Reguler* -> 4 x Rp 7.000 = *Rp 28.000*");
-    buffer.writeln("  _Catatan: Wangi Lavender, Pisah Putih_");
-    buffer.writeln("- *Pengering Ekstra* -> *Rp 10.000*");
-    buffer.writeln("---------------------------------");
-    buffer.writeln("*TOTAL TAGIHAN:* *Rp 38.000*");
-    buffer.writeln("*STATUS PEMBAYARAN:* *LUNAS*");
-    buffer.writeln("---------------------------------");
-    buffer.writeln("*Kupon Cuci:* *3 / 10 Kupon (7 lagi Gratis)*");
-    buffer.writeln("---------------------------------");
-    buffer.writeln(footer);
-
-    return _buildTemplateMessageBubble(buffer.toString());
+    return _buildTemplateMessageBubble(message);
   }
 
   Widget _buildTemplateMessageBubble(String templateText) {

@@ -86,6 +86,22 @@ def get_wa_status():
     return _last_wa_status
 
 
+def logout_wa():
+    """Logout WhatsApp session and purge saved session in Node.js service."""
+    global _last_wa_status, _last_wa_status_time
+    try:
+        resp = requests.post(f"{WA_SERVICE_URL}/logout", timeout=12)
+        _last_wa_status = {"connected": False, "error": "WhatsApp telah dikeluarkan"}
+        _last_wa_status_time = time.time()
+        if resp.status_code == 200:
+            return resp.json()
+        return {"success": False, "error": f"Status code {resp.status_code}"}
+    except Exception as e:
+        _last_wa_status = {"connected": False, "error": str(e)}
+        _last_wa_status_time = time.time()
+        return {"success": False, "error": str(e)}
+
+
 def _normalize_phone(phone):
     """Normalize phone number to international format (62xxx)."""
     if not phone:

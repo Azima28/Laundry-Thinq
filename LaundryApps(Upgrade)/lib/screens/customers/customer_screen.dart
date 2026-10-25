@@ -16,6 +16,7 @@ import '../../utils/contact_import_export_helper.dart';
 import '../orders/receipt_screen.dart';
 import '../../utils/tub_note_helper.dart';
 import '../../utils/revenue_lock_manager.dart';
+import '../../utils/wa_receipt_helper.dart';
 
 class CustomerScreen extends StatefulWidget {
   const CustomerScreen({super.key});
@@ -3761,47 +3762,40 @@ class _CustomerScreenState extends State<CustomerScreen> {
       final d = order.orderDate;
       final dateStr = '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
 
-      String statusBayar = 'BELUM LUNAS';
-      if (order.isPaid || order.paidAmount >= order.totalAmount) {
-        statusBayar = 'LUNAS';
-      } else if (order.paidAmount > 0) {
-        statusBayar = 'BELUM LUNAS (DP: ${formatRp(order.paidAmount)}, Sisa: ${formatRp(order.totalAmount - order.paidAmount)})';
-      }
-
-      final buffer = StringBuffer();
-      buffer.writeln("=========================");
-      buffer.writeln("   *$displayBizName*");
-      buffer.writeln("=========================");
-      buffer.writeln("Halo Kak *${customer.name}*, berikut adalah rincian pesanan cuci Kakak:\n");
-      buffer.writeln("*Nota #${order.id}* - _($dateStr)_");
-      buffer.writeln("---------------------------------");
-      buffer.writeln("*DETAIL LAYANAN:*");
-
-      for (var item in order.items) {
-        if (item.price == 0) {
-          buffer.writeln("- *${item.itemName}* -> *Rp 0 (Gratis)*");
-        } else if (item.quantity == 1) {
-          buffer.writeln("- *${item.itemName}* -> *${formatRp(item.price)}*");
-        } else {
-          buffer.writeln("- *${item.itemName}* -> *${item.quantity} x ${formatRp(item.price)}* = *${formatRp(item.price * item.quantity)}*");
+      String? customerKuponStr;
+      try {
+        final stats = await _db.getCustomerFullStats(
+          customerId: customer.id,
+          name: customer.name,
+          phone: customer.phone,
+        );
+        if (stats['loyalty_enabled'] == true) {
+          final activeKupon = stats['wash_count_active'] ?? 0;
+          final threshold = stats['loyalty_threshold'] ?? 5;
+          final canClaim = activeKupon >= threshold && threshold > 0;
+          customerKuponStr = canClaim
+              ? '$activeKupon / $threshold (Bisa claim gratis cuci)'
+              : '$activeKupon / $threshold';
         }
-        final cleanNote = TubNoteHelper.cleanCustomerNote(item.note);
-        if (cleanNote.isNotEmpty) {
-          buffer.writeln("  _Catatan: ${cleanNote}_");
-        }
-      }
+      } catch (_) {}
 
-      buffer.writeln("---------------------------------");
-      buffer.writeln("*TOTAL TAGIHAN:* *${formatRp(order.totalAmount)}*");
-      buffer.writeln("*STATUS PEMBAYARAN:* *$statusBayar*");
-      buffer.writeln("---------------------------------");
-      buffer.writeln("*INFORMASI:* Cucian Kakak ditangani secara higienis dan cermat di $displayBizName.");
-      buffer.writeln("=========================");
-      buffer.writeln("Terima kasih telah mempercayakan pakaian Kakak kepada kami.");
+      final template = WaReceiptHelper.getActiveTemplate(prefs);
+      final message = WaReceiptHelper.formatReceiptMessage(
+        template: template,
+        storeName: displayBizName,
+        customerName: customer.name,
+        orderId: order.id,
+        orderDateFormatted: dateStr,
+        items: order.items,
+        totalAmount: order.totalAmount,
+        paidAmount: order.paidAmount,
+        isPaid: order.isPaid,
+        customerKuponStr: customerKuponStr,
+      );
 
       final res = await MachineStatusService.instance.sendCustomWa(
         phone: phone,
-        message: buffer.toString(),
+        message: message,
       );
 
       if (mounted) {

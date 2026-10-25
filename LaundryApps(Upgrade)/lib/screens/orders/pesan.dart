@@ -17,6 +17,7 @@ import '../../utils/currency_format.dart';
 import '../../utils/style_constants.dart';
 import '../../utils/tub_note_helper.dart';
 import '../../utils/globals.dart';
+import '../../utils/wa_receipt_helper.dart';
 import 'receipt_screen.dart';
 import 'restock_screen.dart';
 
@@ -1869,82 +1870,57 @@ class _PesanPageState extends State<PesanPage> {
     final d = finalOrder.orderDate;
     final dateStr = '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
 
-    String statusBayar = 'BELUM LUNAS';
-    if (finalOrder.isPaid || paidAmount >= finalOrder.totalAmount) {
-      statusBayar = 'LUNAS';
-    } else if (paidAmount > 0) {
-      statusBayar = 'BELUM LUNAS (Telah Dibayar DP: ${formatRp(paidAmount)})';
-    }
-
     final prefs = await SharedPreferences.getInstance();
     final bizName = prefs.getString('biz_name')?.trim();
     final displayBizName = (bizName != null && bizName.isNotEmpty) ? bizName : 'Smart Laundry';
 
-    final buffer = StringBuffer();
-    buffer.writeln("=========================");
-    buffer.writeln("   *${displayBizName.toUpperCase()}*");
-    buffer.writeln("=========================");
-    buffer.writeln("Halo Kak *$name*, berikut adalah rincian pesanan cuci Kakak:\n");
-    buffer.writeln("*Nota #$orderId* - _($dateStr)_");
-    buffer.writeln("---------------------------------");
-    buffer.writeln("*DETAIL LAYANAN:*");
-
-    for (var item in finalOrder.items) {
-      if (item.price == 0) {
-        buffer.writeln("- *${item.itemName}* -> *Rp 0 (Gratis)*");
-      } else if (item.quantity == 1) {
-        buffer.writeln("- *${item.itemName}* -> *${formatRp(item.price)}*");
-      } else {
-        buffer.writeln("- *${item.itemName}* -> *${item.quantity} x ${formatRp(item.price)}* = *${formatRp(item.price * item.quantity)}*");
-      }
-      final cleanNote = TubNoteHelper.cleanCustomerNote(item.note);
-      if (cleanNote.isNotEmpty) {
-        buffer.writeln("  _Catatan: ${cleanNote}_");
-      }
-    }
-
-    int activeKuponCalc = (_selectedCustomerLoyalty?['wash_count_active'] as num?)?.toInt() ?? 0;
-    if (finalOrder.loyaltyClaimed) {
-      activeKuponCalc = (activeKuponCalc - finalOrder.stampsUsed).clamp(0, 999999);
-    }
-    for (var it in finalOrder.items) {
-      final n = it.itemName.toLowerCase();
-      final m = (it.machineType ?? '').toLowerCase();
-      final bool isPaket = m == 'paket_cuci_kering';
-      final bool isIron = m == 'gosok' || m == 'iron' || n.contains('gosok') || n.contains('setrika') || n.contains('iron') || n.contains('lipat');
-      final bool isWash = (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) && !n.contains('kering saja') && !isIron && !isPaket;
-      if (isPaket) {
-        if (it.earnLoyalty && it.price > 0) {
-          activeKuponCalc += it.quantity;
-        }
-      } else if (isWash) {
-        if (it.earnLoyalty && it.price > 0) {
-          activeKuponCalc += it.quantity;
-        }
-      }
-    }
-
-    buffer.writeln("---------------------------------");
-    buffer.writeln("*TOTAL TAGIHAN:* *${formatRp(finalOrder.totalAmount)}*");
-    buffer.writeln("*STATUS PEMBAYARAN:* *$statusBayar*");
+    String? customerKuponStr;
     if (_loyaltyEnabled) {
-      buffer.writeln("---------------------------------");
-      final bool canClaimLoyalty = activeKuponCalc >= _loyaltyThreshold && _loyaltyThreshold > 0;
-      if (canClaimLoyalty) {
-        buffer.writeln("*Kupon Cuci:* *$activeKuponCalc / $_loyaltyThreshold* _(Kamu bisa claim gratis cuci)_");
-      } else {
-        buffer.writeln("*Kupon Cuci:* *$activeKuponCalc / $_loyaltyThreshold*");
+      int activeKuponCalc = (_selectedCustomerLoyalty?['wash_count_active'] as num?)?.toInt() ?? 0;
+      if (finalOrder.loyaltyClaimed) {
+        activeKuponCalc = (activeKuponCalc - finalOrder.stampsUsed).clamp(0, 999999);
       }
+      for (var it in finalOrder.items) {
+        final n = it.itemName.toLowerCase();
+        final m = (it.machineType ?? '').toLowerCase();
+        final bool isPaket = m == 'paket_cuci_kering';
+        final bool isIron = m == 'gosok' || m == 'iron' || n.contains('gosok') || n.contains('setrika') || n.contains('iron') || n.contains('lipat');
+        final bool isWash = (m == 'cuci' || n.contains('cuci') || n.contains('wash') || n.contains('basah')) && !n.contains('kering saja') && !isIron && !isPaket;
+        if (isPaket) {
+          if (it.earnLoyalty && it.price > 0) {
+            activeKuponCalc += it.quantity;
+          }
+        } else if (isWash) {
+          if (it.earnLoyalty && it.price > 0) {
+            activeKuponCalc += it.quantity;
+          }
+        }
+      }
+
+      final bool canClaimLoyalty = activeKuponCalc >= _loyaltyThreshold && _loyaltyThreshold > 0;
+      customerKuponStr = canClaimLoyalty
+          ? '$activeKuponCalc / $_loyaltyThreshold (Kamu bisa claim gratis cuci)'
+          : '$activeKuponCalc / $_loyaltyThreshold';
     }
-    buffer.writeln("---------------------------------");
-    buffer.writeln("*INFORMASI:* Kakak akan menerima pesan WhatsApp otomatis ketika proses pencucian dimulai dan setelah selesai/siap diambil.");
-    buffer.writeln("=========================");
-    buffer.writeln("Terima kasih telah mempercayakan pakaian Kakak kepada kami.");
+
+    final template = WaReceiptHelper.getActiveTemplate(prefs);
+    final message = WaReceiptHelper.formatReceiptMessage(
+      template: template,
+      storeName: displayBizName,
+      customerName: name,
+      orderId: orderId,
+      orderDateFormatted: dateStr,
+      items: finalOrder.items,
+      totalAmount: finalOrder.totalAmount,
+      paidAmount: paidAmount,
+      isPaid: finalOrder.isPaid,
+      customerKuponStr: customerKuponStr,
+    );
 
     try {
       await MachineStatusService.instance.sendCustomWa(
         phone: phone,
-        message: buffer.toString(),
+        message: message,
       );
     } catch (_) {}
   }

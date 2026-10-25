@@ -233,7 +233,7 @@ def is_last_machine_for_customer(entity_id):
     if not info:
         return True
 
-    name = info.get("name", "").strip().lower()
+    name = (info.get("name") or "").strip().lower()
     phone = info.get("phone")
     order_id = info.get("order_id")
 
@@ -267,7 +267,7 @@ def is_last_machine_for_customer(entity_id):
                         if wa_bridge._normalize_phone(p) == normalized_phone:
                             match = True
                     else:
-                        n = cinfo.get("name", "").strip().lower()
+                        n = (cinfo.get("name") or "").strip().lower()
                         if n and name and n == name and name not in ("pelanggan", "guest", "", "-", "unknown"):
                             match = True
 
@@ -285,7 +285,7 @@ def get_other_active_machines(entity_id):
     if not info:
         return []
 
-    name = info.get("name", "").strip().lower()
+    name = (info.get("name") or "").strip().lower()
     phone = info.get("phone")
 
     normalized_phone = wa_bridge._normalize_phone(phone) if phone else None
@@ -300,7 +300,7 @@ def get_other_active_machines(entity_id):
                     if wa_bridge._normalize_phone(p) == normalized_phone:
                         match = True
                 else:
-                    n = cinfo.get("name", "").strip().lower()
+                    n = (cinfo.get("name") or "").strip().lower()
                     if n and name and n == name and name not in ("pelanggan", "guest", "", "-"):
                         match = True
 
