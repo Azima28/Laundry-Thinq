@@ -133,8 +133,15 @@ class _DashboardPageState extends State<DashboardPage> {
     }
   }
 
+  bool _isNavigating = false;
+
   void _navigate(BuildContext context, String route) {
-    Navigator.pushNamed(context, route).then((_) => _loadDailyMetrics());
+    if (_isNavigating) return;
+    _isNavigating = true;
+    Navigator.pushNamed(context, route).then((_) {
+      _isNavigating = false;
+      _loadDailyMetrics();
+    });
   }
 
   void _selectTab(int index) {
@@ -818,7 +825,14 @@ class _DashboardPageState extends State<DashboardPage> {
       ),
     );
     final res = await _statusService.openWhatsAppWebGUI();
-    if (!res['success'] && mounted) {
+    if (res['success'] == true) {
+      Future.delayed(const Duration(milliseconds: 1500), () {
+        if (mounted) _statusService.pollNow();
+      });
+      Future.delayed(const Duration(seconds: 4), () {
+        if (mounted && !_statusService.waOk) _statusService.pollNow();
+      });
+    } else if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(res['message'] ?? 'Gagal membuka WA'), backgroundColor: Colors.red),
       );
@@ -1115,6 +1129,7 @@ class _DashboardPageState extends State<DashboardPage> {
   Widget _buildKpiRibbonRow() {
     final user = _currentUser ?? widget.user;
     final bool isAdmin = user?.role.toLowerCase() == 'admin';
+    final bool lockEnabled = RevenueLockManager.instance.isLockEnabled;
     final bool canSeeRevenue = RevenueLockManager.instance.isRevenueVisible(user);
 
     return Row(
@@ -1134,8 +1149,8 @@ class _DashboardPageState extends State<DashboardPage> {
             value: canSeeRevenue ? formatRp(_todayRevenue) : 'Rp •••••• 🔒',
             icon: canSeeRevenue ? Icons.payments_rounded : Icons.lock_outline_rounded,
             color: StyleConstants.successColor,
-            onTap: !isAdmin ? () => RevenueLockManager.instance.promptUnlock(context, user: user) : null,
-            tooltip: !isAdmin
+            onTap: (!isAdmin && lockEnabled) ? () => RevenueLockManager.instance.promptUnlock(context, user: user) : null,
+            tooltip: (!isAdmin && lockEnabled)
                 ? (canSeeRevenue
                     ? 'Total kas terbuka. Klik jika ingin mengunci kembali.'
                     : 'Terkunci untuk kasir. Klik untuk membuka dengan password admin.')

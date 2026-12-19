@@ -44,6 +44,44 @@ pat_devices_cache = None
 _last_scan_attempt_time = 0
 LG_CACHE_FILE = resolve_appdata_file("thinq_devices_cache.json")
 
+_route_server_cache = {}
+_route_server_cache_lock = threading.Lock()
+_per_machine_fail_streak = {}
+_per_machine_fail_streak_lock = threading.Lock()
+LG_ROUTE_CACHE_TTL_SECS = 3600
+LG_OFFLINE_FALLBACK_THRESHOLD = 2
+
+
+def _should_enter_lg_offline_fallback(streak, is_rate_limit):
+    return bool(is_rate_limit) or int(streak or 0) >= LG_OFFLINE_FALLBACK_THRESHOLD
+
+
+def _resolve_route_server_cached(country):
+    default_server = "https://api-kic.lgthinq.com"
+    cc_key = (country or "ID").strip().upper() or "ID"
+    with _route_server_cache_lock:
+        cached = _route_server_cache.get(cc_key)
+        if cached and (time.time() - cached[1]) < LG_ROUTE_CACHE_TTL_SECS:
+            return cached[0]
+    try:
+        route_headers = {
+            "x-message-id": get_message_id(),
+            "x-country": country or "ID",
+            "x-service-phase": "OP",
+            "x-api-key": "v6GFvkweNo7DK7yD3ylIZ9w52aKBU0eJ7wLXkSR3",
+        }
+        r_route = requests.get(f"{default_server}/route", headers=route_headers, timeout=5)
+        if r_route.status_code == 200:
+            resolved = r_route.json().get("response", {}).get("apiServer", default_server)
+            if resolved:
+                resolved = str(resolved).rstrip("/")
+                with _route_server_cache_lock:
+                    _route_server_cache[cc_key] = (resolved, time.time())
+                return resolved
+    except Exception as e:
+        print(f"[LG PAT] Route API warning: {e}")
+    return default_server
+
 class PatDeviceInfo:
     def __init__(self, dev_id, name, device_type):
         self.id = dev_id
@@ -183,8 +221,8 @@ def auto_register_machines(devices_info):
                 created_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
                 cursor.execute(
-                    "INSERT INTO machines (name, url, key, created_at) VALUES (?, ?, ?, ?)",
-                    (display_name, target_name, key, created_at)
+                    "INSERT INTO machines (name, url, key, machine_type, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (display_name, target_name, key, key, created_at)
                 )
                 print(f"[LG] Auto-registered new machine in DB: {display_name} ({target_name}, type: {key})")
                 has_new = True
@@ -263,6 +301,30 @@ def save_lg_config(config_dict):
     import config
     return config.save_config(config_dict)
 
+def _is_lg_db_machine(m):
+    """Return True if a machines table row represents an LG ThinQ washer (not manual or Tuya dryer)."""
+    m_type = str(m.get("machine_type") or "").strip().lower()
+    m_key = str(m.get("key") or "").strip().lower()
+    m_url = str(m.get("url") or "").strip()
+    if m_type == "pengering" or m_key in ("pengering", "kering", "dry", "manual"):
+        return False
+    if m_url == "-":
+        return False
+    return True
+
+
+def _resolve_lg_target_from_db(m):
+    """Extract canonical LG ThinQ entity name regardless of SetupWizard/ThinQSettings/legacy origin."""
+    m_url = str(m.get("url") or "").strip()
+    m_key = str(m.get("key") or "").strip()
+    m_name = str(m.get("name") or "").strip()
+    if m_url and m_url not in ("-", "api/washer/state") and not m_url.startswith("http"):
+        return m_url.replace(" ", "_")
+    if m_key and m_key.lower() not in ("cuci", "manual", "pengering", "kering", "dry"):
+        return m_key.replace(" ", "_")
+    return m_name.replace(" ", "_")
+
+
 def reload_devices_from_db():
     """Memuat ulang daftar perangkat LG ThinQ dari database lokal machines."""
     global discovered_devices
@@ -270,10 +332,11 @@ def reload_devices_from_db():
         machines_data = database.get_all_machines()
         lg_devs = []
         for m in machines_data:
-            url = m.get("url")
-            # Jika mesin adalah mesin ThinQ LG (bukan manual "-"), simpan nama target
-            if url and url != "-":
-                lg_devs.append(url)
+            if not _is_lg_db_machine(m):
+                continue
+            target = _resolve_lg_target_from_db(m)
+            if target and target not in lg_devs:
+                lg_devs.append(target)
         with discovered_devices_lock:
             discovered_devices = lg_devs
         print(f"[LG] Reloaded {len(lg_devs)} ThinQ devices from database: {lg_devs}")
@@ -399,21 +462,27 @@ def _get_fallback_remaining_time(target_name):
 def _update_running_machine_fallback(target_name, status_ready, cust_name):
     if status_ready != "ready" or (cust_name and cust_name not in ("", "-", "None", "null")):
         is_running_state = False
+        is_booking_only = False
         try:
             import machine_manager
             with machine_manager.state_transitions_lock:
-                tracker = machine_manager.state_transitions.get(target_name, {})
-                is_running_state = tracker.get("wa_start_sent", False)
+                tracker = dict(machine_manager.state_transitions.get(target_name, {}))
+            if tracker.get("cycle_completed", False):
+                return False
+            is_running_state = bool(tracker.get("saw_running") or tracker.get("wa_start_sent"))
         except Exception:
             pass
 
-        # Also check if database indicates active run
+        # Also check database flag (strictly is_running == 1, NEVER mere booking customer_name!)
         if not is_running_state:
             try:
                 import database
                 db_t = database.get_active_timer(target_name)
-                if db_t and (db_t.get("is_running") or db_t.get("customer_name")):
-                    is_running_state = True
+                if db_t:
+                    if db_t.get("is_running"):
+                        is_running_state = True
+                    elif int(db_t.get("duration_minutes") or 0) <= 5:
+                        is_booking_only = True
             except Exception:
                 pass
 
@@ -424,7 +493,6 @@ def _update_running_machine_fallback(target_name, status_ready, cust_name):
                 latest_state[target_name] = output
                 broadcast(output)
 
-                # Update database checkpoint
                 try:
                     import database
                     database.update_active_timer_checkpoint(
@@ -444,6 +512,22 @@ def _update_running_machine_fallback(target_name, status_ready, cust_name):
                     except Exception as e:
                         print(f"[Fallback] Error triggering completion for {target_name}: {e}")
                 return True
+        elif is_booking_only or status_ready != "ready":
+            # Unstarted 5-minute booking: keep Idle booking display and expire cleanly if countdown elapsed
+            fb_time, fb_sec = _get_fallback_remaining_time(target_name)
+            if fb_time and fb_sec > 0:
+                output = f"{target_name}|Ready|Idle|{fb_time}|-|-|0|{cust_name}"
+                latest_state[target_name] = output
+                broadcast(output)
+                return True
+            elif fb_time is not None and fb_sec <= 0:
+                print(f"[Fallback] Unstarted booking expired for {target_name} during offline poll, auto-releasing without WA.")
+                try:
+                    import machine_manager
+                    machine_manager._expire_booking(target_name)
+                except Exception as e:
+                    print(f"[Fallback] Error expiring booking for {target_name}: {e}")
+                return True
     return False
 
 def _check_all_running_machines_fallback():
@@ -458,7 +542,7 @@ def _check_all_running_machines_fallback():
             run_st = parts[2] if len(parts) > 2 else ""
 
             # If the machine is ALREADY reporting live online sensor data from LG ThinQ, DO NOT overwrite with fallback!
-            if len(parts) >= 6 and run_st in ("Rinsing", "Spinning", "Washing", "Drying", "Running", "Completed", "Idle") and "Offline" not in run_st:
+            if len(parts) >= 6 and "Offline" not in run_st and (machine_manager._is_active_run_state(run_st) or run_st in ("Completed", "Idle", "Standby", "Initial", "Error")):
                 continue
 
             is_running_state = False
@@ -505,10 +589,15 @@ async def lg_polling_loop():
             cycles_to_wait = max(1, 120 // MONITORING_INTERVAL)
             
             if lg_polling_loop.degraded_retry_counter % cycles_to_wait != 1:
-                # Behave like bypass/simulation mode
+                # Behave like bypass/simulation mode (ONLY for washer / cuci machines, never overwrite Tuya dryers!)
                 try:
                     db_m = database.get_all_machines()
-                    devices_to_poll = [m.get("name").replace(' ', '_') for m in db_m]
+                    devices_to_poll = [
+                        m.get("name").replace(' ', '_')
+                        for m in db_m
+                        if str(m.get("key") or "").lower() != "pengering"
+                        and str(m.get("machine_type") or "").lower() != "pengering"
+                    ]
                     if not devices_to_poll:
                         devices_to_poll = ["Mesin_Cuci_1", "Mesin_Cuci_2", "Mesin_Cuci_3", "Mesin_Cuci_4", "Mesin_Cuci_5"]
                 except Exception:
@@ -542,20 +631,8 @@ async def lg_polling_loop():
             country = config.get("country", "ID")
             headers = get_pat_headers(pat_token, country)
             
-            # Fetch route to resolve server URL
-            api_server = "https://api-kic.lgthinq.com"
-            try:
-                route_headers = {
-                    "x-message-id": get_message_id(),
-                    "x-country": country,
-                    "x-service-phase": "OP",
-                    "x-api-key": "v6GFvkweNo7DK7yD3ylIZ9w52aKBU0eJ7wLXkSR3",
-                }
-                r_route = requests.get(f"{api_server}/route", headers=route_headers, timeout=5)
-                if r_route.status_code == 200:
-                    api_server = r_route.json().get("response", {}).get("apiServer", api_server)
-            except Exception as e:
-                print(f"[LG PAT] Route API warning: {e}")
+            # Resolve route server (cached 1h to avoid extra HTTPS failures every cycle)
+            api_server = _resolve_route_server_cached(country)
             
             # Load or Scan devices on start/request (with persistent cache fallback)
             if not pat_devices_cache:
@@ -564,11 +641,23 @@ async def lg_polling_loop():
                     await asyncio.sleep(15)
                     continue
             
-            # Filter ThinQ devices based on database
+            # Filter ThinQ devices based on database (supports ThinQ Settings, Setup Wizard, & Legacy registrations)
             try:
                 db_m = database.get_all_machines()
-                db_active_urls = {m.get("url") for m in db_m if m.get("url") and m.get("url") != "-"}
-                devices_info = [d for d in (pat_devices_cache or []) if d.name.replace(' ', '_') in db_active_urls]
+                db_active_targets = set()
+                for m in db_m:
+                    if not _is_lg_db_machine(m):
+                        continue
+                    t_canon = _resolve_lg_target_from_db(m)
+                    if t_canon:
+                        db_active_targets.add(t_canon.lower())
+                    m_name = str(m.get("name") or "").strip().replace(" ", "_")
+                    if m_name:
+                        db_active_targets.add(m_name.lower())
+                devices_info = [
+                    d for d in (pat_devices_cache or [])
+                    if not db_active_targets or d.name.replace(" ", "_").lower() in db_active_targets
+                ]
             except Exception as db_err:
                 print(f"[LG PAT] Error filtering registered machines: {db_err}")
                 devices_info = pat_devices_cache or []
@@ -599,13 +688,53 @@ async def lg_polling_loop():
                 if current_time < next_poll:
                     return
 
+                def _handle_pat_poll_failure(is_rate_limit=False, err_msg=None):
+                    with _per_machine_fail_streak_lock:
+                        streak = _per_machine_fail_streak.get(target_name, 0) + 1
+                        _per_machine_fail_streak[target_name] = streak
+                    use_fallback = _should_enter_lg_offline_fallback(streak, is_rate_limit)
+                    if is_rate_limit:
+                        backoff = 300
+                        print(f"[LG PAT] Rate limit/quota reached on {target_name}, backing off {backoff}s (5 menit) to recover API quota...")
+                    elif use_fallback:
+                        backoff = 30
+                        if err_msg:
+                            print(f"[LG PAT] Error polling {target_name} (streak {streak}): {err_msg}")
+                    else:
+                        backoff = 10
+                        if err_msg:
+                            print(f"[LG PAT] Transient glitch polling {target_name} (1/{LG_OFFLINE_FALLBACK_THRESHOLD}, retry in 10s): {err_msg}")
+                    if use_fallback:
+                        cust_name = _get_customer_name(target_name) or "-"
+                        if not _update_running_machine_fallback(target_name, status_ready, cust_name):
+                            if target_name not in latest_state:
+                                latest_state[target_name] = f"{target_name}|Ready|Idle|--:--|-|-|0|-"
+                                broadcast(latest_state[target_name])
+                    elif target_name not in latest_state:
+                        latest_state[target_name] = f"{target_name}|Ready|Idle|--:--|-|-|0|-"
+                        broadcast(latest_state[target_name])
+                    with per_machine_next_poll_lock:
+                        per_machine_next_poll[target_name] = current_time + backoff
+
                 try:
-                    req_headers = headers.copy()
-                    req_headers["x-message-id"] = get_message_id()
-                    r_state = requests.get(f"{api_server}/devices/{dev.id}/state", headers=req_headers, timeout=10)
+                    r_state = None
+                    state_url = f"{api_server}/devices/{dev.id}/state"
+                    for attempt in range(2):
+                        try:
+                            req_headers = headers.copy()
+                            req_headers["x-message-id"] = get_message_id()
+                            r_state = requests.get(state_url, headers=req_headers, timeout=10)
+                            break
+                        except requests.RequestException:
+                            if attempt == 0:
+                                time.sleep(0.3)
+                            else:
+                                raise
                     if r_state.status_code == 200:
                         # Reset connectivity failures on successful API call
                         register_success()
+                        with _per_machine_fail_streak_lock:
+                            _per_machine_fail_streak[target_name] = 0
 
                         state_resp = r_state.json().get("response", [{}])
                         state_data = state_resp[0] if isinstance(state_resp, list) and state_resp else {}
@@ -626,7 +755,15 @@ async def lg_polling_loop():
                         elif "PAUSE" in raw_state_str:
                             state = "Running"
                             run_state = "Pause"
-                        elif raw_state_str in ["RUNNING", "RUN", "WASHING", "RINSING", "SPINNING", "DRYING", "DETECTING"]:
+                        elif "ERROR" in raw_state_str or "FAULT" in raw_state_str or raw_state_str in ["DIAGNOSIS"]:
+                            state = "ERROR"
+                            run_state = "Error"
+                        elif raw_state_str in [
+                            "RUNNING", "RUN", "WASHING", "RINSING", "SPINNING",
+                            "DRYING", "DETECTING", "COOLING", "WRINKLE_CARE",
+                            "SOAK", "STEAM_SOFTENING", "RINSE_HOLD", "TUB_CLEAN",
+                            "ADD_DRAIN", "DEHYDRATION"
+                        ]:
                             state = "Running"
                             run_state = current_state_val.capitalize()
                         elif raw_state_str in ["END", "COMPLETE", "COMPLETED"]:
@@ -659,11 +796,14 @@ async def lg_polling_loop():
                             rem_m = int(state_data.get("remainMinute", 0) or state_data.get("remainTime", 0) or 0)
 
                         remain_time = f"{rem_h}:{rem_m:02d}" if (rem_h or rem_m) else "--:--"
+                        raw_thinq_remain = remain_time
+                        fb_sec_used = None
 
                         if (remain_time == "--:--" or not remain_time) and state == "Running" and run_state != "Detecting":
                             fb_time, fb_sec = _get_fallback_remaining_time(target_name)
                             if fb_time:
                                 remain_time = fb_time
+                                fb_sec_used = fb_sec
 
                         current_course = "-"
                         error_msg = "-"
@@ -682,31 +822,46 @@ async def lg_polling_loop():
                             tracker["was_completed"] = is_run_completed
                             completion_tracker[target_name] = tracker
 
+                        import machine_manager
                         try:
-                            import machine_manager
-                            machine_manager.on_thinq_state_change(target_name, run_state, remain_time, is_run_completed)
+                            # Pass live ThinQ HH:MM (or '--:--'), NEVER MM:SS fallback, into state machine
+                            machine_manager.on_thinq_state_change(target_name, run_state, raw_thinq_remain, is_run_completed)
                         except Exception as wa_err:
                             print(f"[LG PAT] WA notification error for {target_name}: {wa_err}")
 
-                        output = f"{target_name}|{state}|{run_state}|{remain_time}|{current_course}|{error_msg}|{completed_str}"
-
+                        # Refresh status & customer after state transition
+                        status_ready = machine_manager.get_machine_status(target_name)
                         cust_name = _get_customer_name(target_name)
-                        if cust_name:
-                            output = f"{output}|{cust_name}"
-                        else:
-                            output = f"{output}|-"
+
+                        # If machine still reports stale END/Completed while a fresh booking hasn't started yet,
+                        # preserve booking display instead of overwriting with Completed.
+                        display_state = state
+                        display_run_state = run_state
+                        display_remain = remain_time
+                        display_completed = completed_str
+                        if is_run_completed and status_ready == "unready" and cust_name:
+                            with machine_manager.state_transitions_lock:
+                                tr_now = machine_manager.state_transitions.get(target_name, {})
+                                saw_run_now = tr_now.get("saw_running", False)
+                            if not saw_run_now:
+                                rem_b = machine_manager.get_remaining_seconds(target_name)
+                                display_state = "Ready"
+                                display_run_state = "Idle"
+                                display_remain = f"{rem_b // 60}:{rem_b % 60:02d}" if rem_b > 0 else "--:--"
+                                display_completed = "0"
+
+                        output = f"{target_name}|{display_state}|{display_run_state}|{display_remain}|{current_course}|{error_msg}|{display_completed}|{cust_name if cust_name else '-'}"
 
                         latest_state[target_name] = output
                         broadcast(output)
 
-                        # Calculate and set the next smart polling time
-                        remain_minutes = 999
-                        try:
-                            parts = remain_time.split(":")
-                            if len(parts) >= 2:
-                                remain_minutes = int(parts[0]) * 60 + int(parts[1])
-                        except:
-                            pass
+                        # Calculate and set the next smart polling time using live ThinQ HH:MM (or fallback seconds)
+                        remain_minutes = machine_manager._parse_thinq_remain_minutes(raw_thinq_remain)
+                        if remain_minutes is None:
+                            if fb_sec_used is not None:
+                                remain_minutes = max(0, int(fb_sec_used) // 60)
+                            else:
+                                remain_minutes = 999
 
                         # Load dynamic intervals with quota safety minimums
                         cfg_idle = max(180, int(config.get("interval_idle", 180)))        # Tahap 1: 3 menit (180s)
@@ -715,7 +870,7 @@ async def lg_polling_loop():
                         cfg_run_low = int(config.get("interval_running_low", 30))         # Tahap 4 Fase B & C: 30 detik
 
                         # Calculate and set dynamic interval based on the 5 lifecycle stages:
-                        is_running = run_state not in ("Idle", "-", "", "Ready", "Standby", "Initial") and "OFFLINE" not in state
+                        is_running = machine_manager._is_active_run_state(run_state) and "OFFLINE" not in state
                         if "PAUSE" in raw_state_str or run_state.lower() == "pause":
                             interval = 30  # Mesin Pause -> 30 detik
                         elif run_state == "Detecting" or raw_state_str == "DETECTING":
@@ -740,27 +895,10 @@ async def lg_polling_loop():
                             per_machine_next_poll[target_name] = current_time + interval
                         print(f"[SmartPoll PAT] Next poll for {target_name} in {interval}s (state={run_state}, remain={remain_time})")
                     else:
-                        is_rate_limit = r_state.status_code == 401 or "1314" in r_state.text or "Exceeded" in r_state.text
-                        # Exponential / long backoff on rate limit: 300s (5 min) to let hourly quota replenish
-                        backoff = 300 if is_rate_limit else 30
-                        if is_rate_limit:
-                            print(f"[LG PAT] Rate limit/quota reached on {target_name}, backing off {backoff}s (5 menit) to recover API quota...")
-                        cust_name = _get_customer_name(target_name) or "-"
-                        if not _update_running_machine_fallback(target_name, status_ready, cust_name):
-                            if target_name not in latest_state:
-                                latest_state[target_name] = f"{target_name}|Ready|Idle|--:--|-|-|0|-"
-                                broadcast(latest_state[target_name])
-                        with per_machine_next_poll_lock:
-                            per_machine_next_poll[target_name] = current_time + backoff
+                        is_rate_limit = r_state.status_code == 401 or r_state.status_code == 429 or "1314" in r_state.text or "Exceeded" in r_state.text
+                        _handle_pat_poll_failure(is_rate_limit=is_rate_limit, err_msg=f"HTTP {r_state.status_code}")
                 except Exception as ex:
-                    print(f"[LG PAT] Error polling {target_name}: {ex}")
-                    cust_name = _get_customer_name(target_name) or "-"
-                    if not _update_running_machine_fallback(target_name, status_ready, cust_name):
-                        if target_name not in latest_state:
-                            latest_state[target_name] = f"{target_name}|Ready|Idle|--:--|-|-|0|-"
-                            broadcast(latest_state[target_name])
-                    with per_machine_next_poll_lock:
-                        per_machine_next_poll[target_name] = current_time + 30
+                    _handle_pat_poll_failure(is_rate_limit=False, err_msg=str(ex))
             
             loop = asyncio.get_running_loop()
             tasks = [loop.run_in_executor(None, poll_pat_device, d) for d in devices_info]

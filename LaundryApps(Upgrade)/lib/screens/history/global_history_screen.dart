@@ -21,6 +21,9 @@ import '../../utils/style_constants.dart';
 import '../../utils/globals.dart';
 import '../../utils/tub_note_helper.dart';
 import '../../utils/revenue_lock_manager.dart';
+import '../../utils/history_search_helper.dart';
+import '../../utils/receipt_payment_helper.dart';
+import '../orders/receipt_screen.dart';
 
 class GlobalHistoryScreen extends StatefulWidget {
   final String initialCategoryTab; // 'buku_besar', 'order', 'cuci', 'pengering', 'gosok'
@@ -87,6 +90,8 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
   Map<int, List<Map<String, dynamic>>> _allUsagesByOrderId = {};
   List<Map<String, dynamic>> _washerUsageHistory = [];
   List<Map<String, dynamic>> _dryerUsageHistory = [];
+  bool _isRegeneratingQris = false;
+  bool _isSavingSettlement = false;
 
   @override
   void initState() {
@@ -217,11 +222,13 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
             startedAt.day == _selectedDate.day;
       }).toList();
 
-      // Count activations per machine on selected date
+      // Count successful/active activations per machine on selected date (exclude Cancelled/Failed)
       final Map<String, int> washerUsageCountMap = {
         for (var m in washerMachines) m.name: 0
       };
       for (var u in dayWasherUsages) {
+        final st = (u['status']?.toString() ?? '').trim().toLowerCase();
+        if (st == 'cancelled' || st == 'canceled' || st == 'failed') continue;
         final mName = u['machine_name']?.toString() ?? '';
         washerUsageCountMap[mName] = (washerUsageCountMap[mName] ?? 0) + 1;
       }
@@ -230,6 +237,8 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
         for (var m in dryerMachines) m.name: 0
       };
       for (var u in dayDryerUsages) {
+        final st = (u['status']?.toString() ?? '').trim().toLowerCase();
+        if (st == 'cancelled' || st == 'canceled' || st == 'failed') continue;
         final mName = u['machine_name']?.toString() ?? '';
         dryerUsageCountMap[mName] = (dryerUsageCountMap[mName] ?? 0) + 1;
       }
@@ -277,8 +286,11 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
 
         int unpaid = (order.totalAmount - order.paidAmount).clamp(0, order.totalAmount);
 
+        final bool isFreeOrFullyPaid = order.totalAmount <= 0 || order.isPaid || unpaid == 0;
         String paymentStatus = 'Lunas';
-        if (order.paidAmount == 0) {
+        if (isFreeOrFullyPaid) {
+          paymentStatus = order.totalAmount <= 0 ? 'Gratis / Lunas' : 'Lunas';
+        } else if (order.paidAmount == 0) {
           paymentStatus = 'Belum Bayar';
         } else if (unpaid > 0) {
           paymentStatus = 'Cicilan (Sisa ${formatRp(unpaid)})';
@@ -291,20 +303,21 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
           target.totalPiutang += unpaid;
         }
 
-        if (order.paidAmount == 0) {
-          target.countBelum++;
-        } else if (unpaid > 0) {
-          target.countCicilan++;
-        } else {
+        if (isFreeOrFullyPaid) {
           target.countLunas++;
+        } else if (order.paidAmount == 0) {
+          target.countBelum++;
+        } else {
+          target.countCicilan++;
         }
 
         if (order.paidAmount > 0) {
-          if (order.paymentMethod.toLowerCase() == 'cash' ||
-              order.paymentMethod.toLowerCase().contains('tunai')) {
-            target.totalCash += order.paidAmount;
-          } else {
+          final pmLower = order.paymentMethod.toLowerCase();
+          if (pmLower.contains('qris') || pmLower.contains('transfer')) {
             target.totalQRIS += order.paidAmount;
+          } else {
+            // Cash / Tunai / Bayar Setengah (DP Tunai) -> Cash ledger (matches Rust backend!)
+            target.totalCash += order.paidAmount;
           }
         }
 
@@ -362,7 +375,7 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
               catName = 'Produk Toko';
             }
 
-            final int itemSubtotal = item.price * item.quantity;
+            final int itemSubtotal = order.effectiveItemSubtotal(item);
             int itemPaid = 0;
             if (order.totalAmount > 0 && itemSubtotal > 0) {
               itemPaid = ((itemSubtotal / order.totalAmount) * order.paidAmount).round();
@@ -595,7 +608,11 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
       final int cycleShare = (categoryTotalAmount / targetCycles).round();
 
       final usages = (allUsagesByOrderId[order.id] ?? [])
-          .where((u) => _isUsageForType(u, machineType))
+          .where((u) {
+            final st = (u['status']?.toString() ?? '').trim().toLowerCase();
+            if (st == 'cancelled' || st == 'canceled' || st == 'failed') return false;
+            return _isUsageForType(u, machineType);
+          })
           .toList();
       usages.sort((a, b) => (a['started_at'] as String).compareTo(b['started_at'] as String));
 
@@ -1266,12 +1283,37 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
               TextField(
                 controller: controller,
                 keyboardType: TextInputType.number,
+                onChanged: (_) => setStateDialog(() {}),
                 decoration: const InputDecoration(
                   labelText: 'Nominal Bayar Pelunasan (Rp)',
                   border: OutlineInputBorder(),
                   prefixText: 'Rp ',
                 ),
               ),
+              if (selectedMethod == 'cash') ...[
+                const SizedBox(height: 8),
+                Builder(
+                  builder: (_) {
+                    final inputAmount = int.tryParse(controller.text) ?? 0;
+                    final kembalian = inputAmount > sisaTagihan ? (inputAmount - sisaTagihan) : 0;
+                    return Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFECFDF5),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0xFFA7F3D0)),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('Uang Kembalian:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF047857))),
+                          Text(formatRp(kembalian), style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w900, color: Color(0xFF047857))),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ],
               const SizedBox(height: 12),
               const Text('Metode Pembayaran:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
               Row(
@@ -1300,28 +1342,32 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
             ),
             ElevatedButton(
               style: ElevatedButton.styleFrom(backgroundColor: StyleConstants.primaryColor, foregroundColor: Colors.white),
-              onPressed: () async {
-                final inputAmount = int.tryParse(controller.text) ?? 0;
-                if (inputAmount <= 0) {
-                  Globals.showErrorSnackBar('Nominal bayar tidak valid.');
-                  return;
-                }
+              onPressed: _isSavingSettlement
+                  ? null
+                  : () async {
+                      final inputAmount = int.tryParse(controller.text) ?? 0;
+                      if (inputAmount <= 0) {
+                        Globals.showErrorSnackBar('Nominal bayar tidak valid.');
+                        return;
+                      }
+                      _isSavingSettlement = true;
+                      setStateDialog(() {});
+                      try {
+                        final updated = ReceiptPaymentHelper.resolveSettlementOrder(
+                          order: order,
+                          inputAmount: inputAmount,
+                          selectedMethod: selectedMethod,
+                        );
+                        final isFullyPaid = updated.isPaid;
 
-                final totalNewPaid = order.paidAmount + inputAmount;
-                final isFullyPaid = totalNewPaid >= order.totalAmount;
-
-                final updated = order.copyWith(
-                  isPaid: isFullyPaid,
-                  paidAmount: isFullyPaid ? order.totalAmount : totalNewPaid,
-                  paymentMethod: selectedMethod,
-                  paymentTimestamp: DateTime.now(),
-                );
-
-                await _db.updateOrder(updated);
-                if (mounted) Navigator.pop(ctx);
-                _loadAllData();
-                Globals.showSuccessSnackBar(isFullyPaid ? 'Pembayaran Lunas berhasil dicatat!' : 'Cicilan masuk berhasil dicatat!');
-              },
+                        await _db.updateOrder(updated);
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        _loadAllData();
+                        Globals.showSuccessSnackBar(isFullyPaid ? 'Pembayaran Lunas berhasil dicatat.' : 'Cicilan masuk berhasil dicatat.');
+                      } finally {
+                        _isSavingSettlement = false;
+                      }
+                    },
               child: const Text('Simpan Pembayaran'),
             ),
           ],
@@ -1722,31 +1768,63 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
                             const SizedBox(height: 10),
 
                             // 4. Financial Summary Rows
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                const Text('Total Tagihan:', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5)),
-                                Text(formatRp(order.totalAmount), style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15, color: StyleConstants.primaryColor)),
-                              ],
+                            Builder(
+                              builder: (_) {
+                                final paymentSummary = ReceiptPaymentHelper.fromOrder(order);
+                                return Column(
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        const Text('${ReceiptPaymentHelper.labelTotalTagihan}:', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5)),
+                                        Text(formatRp(paymentSummary.totalTagihan), style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15, color: StyleConstants.primaryColor)),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        const Text('${ReceiptPaymentHelper.labelUangBayar}:', style: TextStyle(fontSize: 12.5, color: StyleConstants.textMuted, fontWeight: FontWeight.w700)),
+                                        Text(
+                                          formatRp(paymentSummary.uangBayar),
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.w800,
+                                            fontSize: 13,
+                                            color: paymentSummary.uangBayar > 0 ? StyleConstants.successColor : StyleConstants.textMuted,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        const Text('${ReceiptPaymentHelper.labelUangKembalian}:', style: TextStyle(fontSize: 12.5, color: StyleConstants.textMuted, fontWeight: FontWeight.w700)),
+                                        Text(
+                                          formatRp(paymentSummary.uangKembalian),
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.w800,
+                                            fontSize: 13,
+                                            color: paymentSummary.uangKembalian > 0 ? const Color(0xFFD97706) : StyleConstants.textMuted,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    if (paymentSummary.sisaTagihan > 0) ...[
+                                      const SizedBox(height: 4),
+                                      Row(
+                                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                        children: [
+                                          const Text('Sisa Tagihan (Piutang):', style: TextStyle(fontSize: 12.5, color: StyleConstants.dangerColor, fontWeight: FontWeight.bold)),
+                                          Text(formatRp(paymentSummary.sisaTagihan), style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 13.5, color: StyleConstants.dangerColor)),
+                                        ],
+                                      ),
+                                    ],
+                                  ],
+                                );
+                              },
                             ),
-                            const SizedBox(height: 4),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                const Text('Telah Dibayar (Kasir):', style: TextStyle(fontSize: 12.5, color: StyleConstants.textMuted)),
-                                Text(formatRp(order.paidAmount), style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13, color: StyleConstants.successColor)),
-                              ],
-                            ),
-                            if (order.totalAmount > order.paidAmount) ...[
-                              const SizedBox(height: 4),
-                              Row(
-                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                children: [
-                                  const Text('Sisa Tagihan (Piutang):', style: TextStyle(fontSize: 12.5, color: StyleConstants.dangerColor, fontWeight: FontWeight.bold)),
-                                  Text(formatRp(order.totalAmount - order.paidAmount), style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 13.5, color: StyleConstants.dangerColor)),
-                                ],
-                              ),
-                            ],
                           ],
                         ),
                       ),
@@ -1894,6 +1972,31 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => ReceiptScreen(
+                              order: order,
+                              isPaid: order.isPaid,
+                              paymentMethod: order.paymentMethod,
+                              paidAmount: order.paidAmount,
+                              autoPrint: false,
+                            ),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.receipt_long_rounded, size: 17),
+                      label: const Text('Buka & Cetak Nota', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: StyleConstants.primaryColor,
+                        side: const BorderSide(color: StyleConstants.primaryColor),
+                        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
                     ElevatedButton(
                       style: ElevatedButton.styleFrom(
                         backgroundColor: StyleConstants.sidebarBackground,
@@ -1916,12 +2019,14 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
   }
 
   Future<void> _regenerateQrisForOrder(Order order) async {
+    if (_isRegeneratingQris) return;
     final remainingAmount = order.totalAmount - order.paidAmount;
     if (remainingAmount <= 0) {
       Globals.showWarningSnackBar('Tagihan nota ini sudah lunas.');
       return;
     }
 
+    _isRegeneratingQris = true;
     Globals.showSuccessSnackBar('Membuat kode QRIS baru untuk Nota #${order.id}...');
 
     try {
@@ -1973,6 +2078,8 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
       }
     } catch (e) {
       Globals.showErrorSnackBar('Error membuat QRIS: $e');
+    } finally {
+      _isRegeneratingQris = false;
     }
   }
 
@@ -2604,6 +2711,72 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
     }
   }
 
+  Set<String> _getOrderMachineNames(Order order) {
+    final usages = _allUsagesByOrderId[order.id] ?? [];
+    final assignedName = _machineNameMap[order.assignedMachineId];
+    final names = usages
+        .map((u) => u['machine_name']?.toString() ?? '')
+        .where((name) => name.isNotEmpty)
+        .toSet();
+    if (assignedName != null && assignedName.isNotEmpty) {
+      names.add(assignedName);
+    }
+    return names;
+  }
+
+  List<Map<String, dynamic>> _filterLedgerList(
+    List<Map<String, dynamic>> entries,
+    String query,
+  ) {
+    if (query.trim().isEmpty) return entries;
+    return entries.where((entry) {
+      final orderObj = entry['order_obj'];
+      final machineNames =
+          orderObj is Order ? _getOrderMachineNames(orderObj) : const <String>[];
+      return HistorySearchHelper.matchesLedgerEntry(
+        entry,
+        query,
+        machineNames: machineNames,
+      );
+    }).toList();
+  }
+
+  Widget _buildSearchField({
+    required String hintText,
+    required Color accentColor,
+  }) {
+    return SizedBox(
+      height: 38,
+      child: TextField(
+        controller: _searchCtrl,
+        style: const TextStyle(fontSize: 12.5),
+        decoration: InputDecoration(
+          prefixIcon: Icon(Icons.search_rounded, size: 18, color: accentColor),
+          suffixIcon: _searchCtrl.text.isNotEmpty
+              ? IconButton(
+                  icon: const Icon(Icons.clear_rounded, size: 16, color: StyleConstants.textMuted),
+                  tooltip: 'Hapus pencarian',
+                  onPressed: () => _searchCtrl.clear(),
+                )
+              : null,
+          hintText: hintText,
+          hintStyle: const TextStyle(fontSize: 12, color: StyleConstants.textMuted),
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 0),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(8),
+            borderSide: const BorderSide(color: StyleConstants.borderLight),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(8),
+            borderSide: const BorderSide(color: StyleConstants.borderLight),
+          ),
+          filled: true,
+          fillColor: Colors.white,
+        ),
+      ),
+    );
+  }
+
   // ==========================================
   // VIEW 1: BUKU BESAR & KAS GLOBAL
   // ==========================================
@@ -2612,31 +2785,46 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
     final int totalKasMasuk = _laundry.totalDiterima + _gosokData.totalDiterima;
     final int totalPiutang = _laundry.totalPiutang + _gosokData.totalPiutang;
     final int netProfit = totalKasMasuk - _totalPengeluaran;
+    final String query = _searchCtrl.text.trim();
+
+    final filteredCombined = _filterLedgerList(_combinedLedgerEntries, query);
+    final filteredCuci = _filterLedgerList(_cuciLedgerList, query);
+    final filteredKering = _filterLedgerList(_keringLedgerList, query);
+    final filteredGratis = _filterLedgerList(_gratisLedgerList, query);
+    final filteredToko = _filterLedgerList(_tokoLedgerList, query);
+    final filteredGosok = _filterLedgerList(_gosokList, query);
+    final filteredPengeluaran = _filterLedgerList(_pengeluaranList, query);
+    final filteredStockLogs = _stockLogsList
+        .where((log) => HistorySearchHelper.matchesStockLog(log, query))
+        .toList();
 
     List<Map<String, dynamic>> filteredList = [];
     switch (_bukuBesarSubTab) {
       case 'cuci':
-        filteredList = _cuciLedgerList;
+        filteredList = filteredCuci;
         break;
       case 'pengering':
-        filteredList = _keringLedgerList;
+        filteredList = filteredKering;
         break;
       case 'gratis':
-        filteredList = _gratisLedgerList;
+        filteredList = filteredGratis;
         break;
       case 'toko':
-        filteredList = _tokoLedgerList;
+        filteredList = filteredToko;
         break;
       case 'gosok':
-        filteredList = _gosokList;
+        filteredList = filteredGosok;
         break;
       case 'pengeluaran':
-        filteredList = _pengeluaranList;
+        filteredList = filteredPengeluaran;
         break;
       case 'semua':
       default:
-        filteredList = _combinedLedgerEntries;
+        filteredList = filteredCombined;
     }
+
+    final int activeResultCount =
+        _bukuBesarSubTab == 'stok' ? filteredStockLogs.length : filteredList.length;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2651,31 +2839,65 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
         ),
         const SizedBox(height: 12),
 
+        // Search Bar for Buku Besar (applies to all Buku Besar sub-tabs)
+        Row(
+          children: [
+            Expanded(
+              child: _buildSearchField(
+                hintText: 'Cari nama pelanggan, no. WhatsApp, nota (#ID), layanan, metode bayar, pengeluaran, atau stok...',
+                accentColor: StyleConstants.primaryColor,
+              ),
+            ),
+            if (query.isNotEmpty) ...[
+              const SizedBox(width: 10),
+              Container(
+                height: 38,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFEFF6FF),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0xFFBFDBFE)),
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  '$activeResultCount hasil ditemukan',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF1D4ED8),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 10),
+
         // Sub-filter Tabs for Buku Besar
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: Row(
             children: [
-              _ledgerSubTab('semua', 'Semua Mutasi (${_combinedLedgerEntries.length})'),
+              _ledgerSubTab('semua', 'Semua Mutasi (${filteredCombined.length})'),
               const SizedBox(width: 8),
-              _ledgerSubTab('cuci', 'Layanan Cuci (${_cuciLedgerList.length})'),
+              _ledgerSubTab('cuci', 'Layanan Cuci (${filteredCuci.length})'),
               const SizedBox(width: 8),
-              _ledgerSubTab('pengering', 'Layanan Pengering (${_keringLedgerList.length})'),
+              _ledgerSubTab('pengering', 'Layanan Pengering (${filteredKering.length})'),
               if (_gratisLedgerList.isNotEmpty) ...[
                 const SizedBox(width: 8),
-                _ledgerSubTab('gratis', 'Cuci Gratis (${_gratisLedgerList.length})'),
+                _ledgerSubTab('gratis', 'Cuci Gratis (${filteredGratis.length})'),
               ],
               if (_tokoLedgerList.isNotEmpty) ...[
                 const SizedBox(width: 8),
-                _ledgerSubTab('toko', 'Produk Toko (${_tokoLedgerList.length})'),
+                _ledgerSubTab('toko', 'Produk Toko (${filteredToko.length})'),
               ],
               const SizedBox(width: 8),
-              _ledgerSubTab('gosok', 'Setrika (${_gosokList.length})'),
+              _ledgerSubTab('gosok', 'Setrika (${filteredGosok.length})'),
               const SizedBox(width: 8),
-              _ledgerSubTab('pengeluaran', 'Pengeluaran Kas (${_pengeluaranList.length})'),
+              _ledgerSubTab('pengeluaran', 'Pengeluaran Kas (${filteredPengeluaran.length})'),
               if (_stockLogsList.isNotEmpty) ...[
                 const SizedBox(width: 8),
-                _ledgerSubTab('stok', 'Riwayat Restock (${_stockLogsList.length})'),
+                _ledgerSubTab('stok', 'Riwayat Restock (${filteredStockLogs.length})'),
               ],
             ],
           ),
@@ -2685,11 +2907,19 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
         // Data Table
         Expanded(
           child: _bukuBesarSubTab == 'stok'
-              ? (_stockLogsList.isEmpty
-                  ? _buildEmptyState('Belum ada riwayat update stok pada tanggal ini.')
-                  : _buildStockLogsTable(_stockLogsList))
+              ? (filteredStockLogs.isEmpty
+                  ? _buildEmptyState(
+                      query.isNotEmpty
+                          ? 'Tidak ada riwayat update stok yang sesuai dengan pencarian "$query".'
+                          : 'Belum ada riwayat update stok pada tanggal ini.',
+                    )
+                  : _buildStockLogsTable(filteredStockLogs))
               : (filteredList.isEmpty
-                  ? _buildEmptyState('Belum ada transaksi atau pengeluaran pada tanggal ini.')
+                  ? _buildEmptyState(
+                      query.isNotEmpty
+                          ? 'Tidak ada data pembukuan yang sesuai dengan pencarian "$query".'
+                          : 'Belum ada transaksi atau pengeluaran pada tanggal ini.',
+                    )
                   : _buildLedgerTable(filteredList, totalKasMasuk, _totalPengeluaran)),
         ),
       ],
@@ -3109,14 +3339,15 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
     required Color accentColor,
     required IconData icon,
   }) {
-    final query = _searchCtrl.text.toLowerCase().trim();
+    final query = _searchCtrl.text.trim();
 
     final filtered = ordersList.where((order) {
-      final matchesQuery = query.isEmpty ||
-          order.customerName.toLowerCase().contains(query) ||
-          (order.customerPhone ?? '').contains(query) ||
-          '${order.id}'.contains(query) ||
-          order.items.any((it) => it.itemName.toLowerCase().contains(query));
+      final orderMachines = _getOrderMachineNames(order);
+      final matchesQuery = HistorySearchHelper.matchesOrder(
+        order,
+        query,
+        machineNames: orderMachines,
+      );
 
       bool matchesStatus = true;
       if (_statusFilter != 'Semua') {
@@ -3135,12 +3366,6 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
 
       bool matchesMachine = true;
       if (_selectedMachineFilter.isNotEmpty && (categoryKey == 'cuci' || categoryKey == 'pengering' || categoryKey == 'order')) {
-        final usages = _allUsagesByOrderId[order.id] ?? [];
-        final assignedName = _machineNameMap[order.assignedMachineId];
-        final orderMachines = usages.map((u) => u['machine_name']?.toString() ?? '').toSet();
-        if (assignedName != null && assignedName.isNotEmpty) {
-          orderMachines.add(assignedName);
-        }
         matchesMachine = orderMachines.any((m) => _selectedMachineFilter.contains(m));
       }
 
@@ -3242,21 +3467,9 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
         Row(
           children: [
             Expanded(
-              child: SizedBox(
-                height: 38,
-                child: TextField(
-                  controller: _searchCtrl,
-                  style: const TextStyle(fontSize: 12.5),
-                  decoration: InputDecoration(
-                    prefixIcon: Icon(Icons.search_rounded, size: 18, color: accentColor),
-                    hintText: 'Cari nama pelanggan, nomor WhatsApp, nomor nota, atau item...',
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 0),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: const BorderSide(color: StyleConstants.borderLight)),
-                    enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: const BorderSide(color: StyleConstants.borderLight)),
-                    filled: true,
-                    fillColor: Colors.white,
-                  ),
-                ),
+              child: _buildSearchField(
+                hintText: 'Cari nama pelanggan, nomor WhatsApp, nomor nota, mesin, atau item...',
+                accentColor: accentColor,
               ),
             ),
             const SizedBox(width: 10),
@@ -3763,7 +3976,7 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
                 _vDivider(),
                 const SizedBox(width: 65, child: Center(child: Text('NOTA', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: StyleConstants.textMuted)))),
                 _vDivider(),
-                const SizedBox(width: 100, child: Center(child: Text('AKSI', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: StyleConstants.textMuted)))),
+                const SizedBox(width: 112, child: Center(child: Text('AKSI', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: StyleConstants.textMuted)))),
               ],
             ),
           ),
@@ -3958,45 +4171,61 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
                           ),
                           _vDivider(),
                           SizedBox(
-                            width: 100,
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                IconButton(
-                                  icon: const Icon(Icons.receipt_rounded, size: 17, color: StyleConstants.primaryColor),
-                                  tooltip: 'Rincian Nota',
-                                  constraints: const BoxConstraints(),
-                                  padding: const EdgeInsets.all(6),
-                                  onPressed: () => _showOrderDetailsDialog(order),
-                                ),
-                                if (!order.isPaid) ...[
-                                  const SizedBox(width: 4),
+                            width: 112,
+                            child: Theme(
+                              data: Theme.of(ctx).copyWith(
+                                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
                                   IconButton(
-                                    icon: const Icon(Icons.payments_rounded, size: 17, color: StyleConstants.successColor),
-                                    tooltip: 'Pelunasan',
-                                    constraints: const BoxConstraints(),
-                                    padding: const EdgeInsets.all(6),
-                                    onPressed: () => _showOrderPaymentDialog(order),
+                                    icon: const Icon(Icons.receipt_rounded, size: 17, color: StyleConstants.primaryColor),
+                                    tooltip: 'Rincian Nota',
+                                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                                    padding: const EdgeInsets.all(5),
+                                    style: IconButton.styleFrom(
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      minimumSize: const Size(28, 28),
+                                      padding: const EdgeInsets.all(5),
+                                    ),
+                                    onPressed: () => _showOrderDetailsDialog(order),
+                                  ),
+                                  if (!order.isPaid) ...[
+                                    const SizedBox(width: 4),
+                                    IconButton(
+                                      icon: const Icon(Icons.payments_rounded, size: 17, color: StyleConstants.successColor),
+                                      tooltip: 'Pelunasan',
+                                      constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                                      padding: const EdgeInsets.all(5),
+                                      style: IconButton.styleFrom(
+                                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                        minimumSize: const Size(28, 28),
+                                        padding: const EdgeInsets.all(5),
+                                      ),
+                                      onPressed: () => _showOrderPaymentDialog(order),
+                                    ),
+                                  ],
+                                  const SizedBox(width: 4),
+                                  PopupMenuButton<String>(
+                                    icon: const Icon(Icons.more_vert_rounded, size: 16, color: StyleConstants.textMuted),
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                                    tooltip: 'Ubah Status',
+                                    onSelected: (newStatus) async {
+                                      await _orderRepo.updateOrderStatus(order.id!, newStatus);
+                                      _loadAllData();
+                                      Globals.showSuccessSnackBar('Status pengerjaan diperbarui menjadi $newStatus');
+                                    },
+                                    itemBuilder: (ctx) => [
+                                      const PopupMenuItem(value: 'Pending', child: Text('Set: Pending')),
+                                      const PopupMenuItem(value: 'Proses', child: Text('Set: Proses')),
+                                      const PopupMenuItem(value: 'Selesai', child: Text('Set: Selesai')),
+                                    ],
                                   ),
                                 ],
-                                const SizedBox(width: 4),
-                                PopupMenuButton<String>(
-                                  icon: const Icon(Icons.more_vert_rounded, size: 16, color: StyleConstants.textMuted),
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(),
-                                  tooltip: 'Ubah Status',
-                                  onSelected: (newStatus) async {
-                                    await _orderRepo.updateOrderStatus(order.id!, newStatus);
-                                    _loadAllData();
-                                    Globals.showSuccessSnackBar('Status pengerjaan diperbarui menjadi $newStatus');
-                                  },
-                                  itemBuilder: (ctx) => [
-                                    const PopupMenuItem(value: 'Pending', child: Text('Set: Pending')),
-                                    const PopupMenuItem(value: 'Proses', child: Text('Set: Proses')),
-                                    const PopupMenuItem(value: 'Selesai', child: Text('Set: Selesai')),
-                                  ],
-                                ),
-                              ],
+                              ),
                             ),
                           ),
                         ],
@@ -4022,17 +4251,19 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
     required Color accentColor,
     required IconData icon,
   }) {
-    final query = _searchCtrl.text.toLowerCase().trim();
+    final query = _searchCtrl.text.trim();
 
     final filtered = rowsList.where((row) {
-      final matchesQuery = query.isEmpty ||
-          row.order.customerName.toLowerCase().contains(query) ||
-          (row.order.customerPhone ?? '').contains(query) ||
-          '${row.order.id}'.contains(query) ||
-          (row.machineName ?? '').toLowerCase().contains(query) ||
-          row.tubWeight.toLowerCase().contains(query) ||
-          row.generalNote.toLowerCase().contains(query) ||
-          row.itemName.toLowerCase().contains(query);
+      final matchesQuery = HistorySearchHelper.matchesMachineCycle(
+        order: row.order,
+        machineName: row.machineName,
+        itemName: row.itemName,
+        tubWeight: row.tubWeight,
+        generalNote: row.generalNote,
+        usageStatus: row.usageStatus,
+        isQueue: row.isQueue,
+        rawQuery: query,
+      );
 
       bool matchesStatus = true;
       if (_statusFilter != 'Semua') {
@@ -4145,21 +4376,9 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
         Row(
           children: [
             Expanded(
-              child: SizedBox(
-                height: 38,
-                child: TextField(
-                  controller: _searchCtrl,
-                  style: const TextStyle(fontSize: 12.5),
-                  decoration: InputDecoration(
-                    prefixIcon: Icon(Icons.search_rounded, size: 18, color: accentColor),
-                    hintText: 'Cari pelanggan, nota, mesin (${categoryKey == 'cuci' ? 'Cuci 1' : 'Pengering 1'}), tabung, atau catatan...',
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 0),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: const BorderSide(color: StyleConstants.borderLight)),
-                    enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: const BorderSide(color: StyleConstants.borderLight)),
-                    filled: true,
-                    fillColor: Colors.white,
-                  ),
-                ),
+              child: _buildSearchField(
+                hintText: 'Cari pelanggan, nota, mesin (${categoryKey == 'cuci' ? 'Cuci 1' : 'Pengering 1'}), tabung, atau catatan...',
+                accentColor: accentColor,
               ),
             ),
             const SizedBox(width: 10),
@@ -4243,7 +4462,7 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
                 _vDivider(),
                 const SizedBox(width: 65, child: Center(child: Text('NOTA', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: StyleConstants.textMuted)))),
                 _vDivider(),
-                const SizedBox(width: 100, child: Center(child: Text('AKSI', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: StyleConstants.textMuted)))),
+                const SizedBox(width: 112, child: Center(child: Text('AKSI', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: StyleConstants.textMuted)))),
               ],
             ),
           ),
@@ -4551,45 +4770,61 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
 
                           // 10. AKSI
                           SizedBox(
-                            width: 100,
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                IconButton(
-                                  icon: const Icon(Icons.receipt_rounded, size: 17, color: StyleConstants.primaryColor),
-                                  tooltip: 'Rincian Nota',
-                                  constraints: const BoxConstraints(),
-                                  padding: const EdgeInsets.all(6),
-                                  onPressed: () => _showOrderDetailsDialog(order),
-                                ),
-                                if (!order.isPaid) ...[
-                                  const SizedBox(width: 4),
+                            width: 112,
+                            child: Theme(
+                              data: Theme.of(ctx).copyWith(
+                                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
                                   IconButton(
-                                    icon: const Icon(Icons.payments_rounded, size: 17, color: StyleConstants.successColor),
-                                    tooltip: 'Pelunasan',
-                                    constraints: const BoxConstraints(),
-                                    padding: const EdgeInsets.all(6),
-                                    onPressed: () => _showOrderPaymentDialog(order),
+                                    icon: const Icon(Icons.receipt_rounded, size: 17, color: StyleConstants.primaryColor),
+                                    tooltip: 'Rincian Nota',
+                                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                                    padding: const EdgeInsets.all(5),
+                                    style: IconButton.styleFrom(
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      minimumSize: const Size(28, 28),
+                                      padding: const EdgeInsets.all(5),
+                                    ),
+                                    onPressed: () => _showOrderDetailsDialog(order),
+                                  ),
+                                  if (!order.isPaid) ...[
+                                    const SizedBox(width: 4),
+                                    IconButton(
+                                      icon: const Icon(Icons.payments_rounded, size: 17, color: StyleConstants.successColor),
+                                      tooltip: 'Pelunasan',
+                                      constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                                      padding: const EdgeInsets.all(5),
+                                      style: IconButton.styleFrom(
+                                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                        minimumSize: const Size(28, 28),
+                                        padding: const EdgeInsets.all(5),
+                                      ),
+                                      onPressed: () => _showOrderPaymentDialog(order),
+                                    ),
+                                  ],
+                                  const SizedBox(width: 4),
+                                  PopupMenuButton<String>(
+                                    icon: const Icon(Icons.more_vert_rounded, size: 16, color: StyleConstants.textMuted),
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                                    tooltip: 'Ubah Status',
+                                    onSelected: (newStatus) async {
+                                      await _orderRepo.updateOrderStatus(order.id!, newStatus);
+                                      _loadAllData();
+                                      Globals.showSuccessSnackBar('Status pengerjaan diperbarui menjadi $newStatus');
+                                    },
+                                    itemBuilder: (ctx) => [
+                                      const PopupMenuItem(value: 'Pending', child: Text('Set: Pending')),
+                                      const PopupMenuItem(value: 'Proses', child: Text('Set: Proses')),
+                                      const PopupMenuItem(value: 'Selesai', child: Text('Set: Selesai')),
+                                    ],
                                   ),
                                 ],
-                                const SizedBox(width: 4),
-                                PopupMenuButton<String>(
-                                  icon: const Icon(Icons.more_vert_rounded, size: 16, color: StyleConstants.textMuted),
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(),
-                                  tooltip: 'Ubah Status',
-                                  onSelected: (newStatus) async {
-                                    await _orderRepo.updateOrderStatus(order.id!, newStatus);
-                                    _loadAllData();
-                                    Globals.showSuccessSnackBar('Status pengerjaan diperbarui menjadi $newStatus');
-                                  },
-                                  itemBuilder: (ctx) => [
-                                    const PopupMenuItem(value: 'Pending', child: Text('Set: Pending')),
-                                    const PopupMenuItem(value: 'Proses', child: Text('Set: Proses')),
-                                    const PopupMenuItem(value: 'Selesai', child: Text('Set: Selesai')),
-                                  ],
-                                ),
-                              ],
+                              ),
                             ),
                           ),
                         ],
@@ -4609,19 +4844,11 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
   // VIEW 3: STOCK UPDATE & RESTOCK WORKSTATION
   // ==========================================
   Widget _buildStockHistoryWorkstation() {
-    final query = _searchCtrl.text.toLowerCase().trim();
+    final query = _searchCtrl.text.trim();
 
-    final filtered = _stockLogsList.where((log) {
-      final itemName = (log['item_name'] ?? '').toString().toLowerCase();
-      final userName = (log['user_name'] ?? '').toString().toLowerCase();
-      final notes = (log['notes'] ?? '').toString().toLowerCase();
-      final idStr = '${log['id']}';
-      return query.isEmpty ||
-          itemName.contains(query) ||
-          userName.contains(query) ||
-          notes.contains(query) ||
-          idStr.contains(query);
-    }).toList();
+    final filtered = _stockLogsList
+        .where((log) => HistorySearchHelper.matchesStockLog(log, query))
+        .toList();
 
     int totalAddedPcs = 0;
     final Set<String> distinctProducts = {};
@@ -4686,30 +4913,9 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
         Row(
           children: [
             Expanded(
-              child: Container(
-                height: 38,
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: StyleConstants.borderLight),
-                ),
-                child: TextField(
-                  controller: _searchCtrl,
-                  style: const TextStyle(fontSize: 12.5),
-                  decoration: InputDecoration(
-                    hintText: 'Cari nama barang, kasir, atau keterangan restock...',
-                    hintStyle: const TextStyle(fontSize: 12, color: StyleConstants.textMuted),
-                    prefixIcon: const Icon(Icons.search_rounded, size: 18, color: StyleConstants.textMuted),
-                    suffixIcon: _searchCtrl.text.isNotEmpty
-                        ? IconButton(
-                            icon: const Icon(Icons.clear_rounded, size: 16),
-                            onPressed: () => _searchCtrl.clear(),
-                          )
-                        : null,
-                    border: InputBorder.none,
-                    contentPadding: const EdgeInsets.symmetric(vertical: 9),
-                  ),
-                ),
+              child: _buildSearchField(
+                hintText: 'Cari nama barang, kasir, atau keterangan restock...',
+                accentColor: const Color(0xFF7C3AED),
               ),
             ),
             const SizedBox(width: 10),
@@ -4761,9 +4967,11 @@ class _GlobalHistoryScreenState extends State<GlobalHistoryScreen> {
         Expanded(
           child: filtered.isEmpty
               ? _buildEmptyState(
-                  _selectedUserId != null
-                      ? 'Tidak ada riwayat restock oleh ${_userNameMap[_selectedUserId]} pada tanggal ini.'
-                      : 'Belum ada riwayat update / restock stok pada tanggal ini.',
+                  query.isNotEmpty
+                      ? 'Tidak ada riwayat restock yang sesuai dengan pencarian "$query".'
+                      : (_selectedUserId != null
+                          ? 'Tidak ada riwayat restock oleh ${_userNameMap[_selectedUserId]} pada tanggal ini.'
+                          : 'Belum ada riwayat update / restock stok pada tanggal ini.'),
                 )
               : _buildStockLogsTable(filtered),
         ),

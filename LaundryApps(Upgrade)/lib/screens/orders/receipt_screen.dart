@@ -11,6 +11,7 @@ import '../../utils/currency_format.dart';
 import '../../utils/style_constants.dart';
 import '../../utils/globals.dart';
 import '../../utils/wa_receipt_helper.dart';
+import '../../utils/receipt_payment_helper.dart';
 
 class ReceiptScreen extends StatefulWidget {
   final Order order;
@@ -42,6 +43,7 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
   String _bizAddress = 'Layanan Cuci & Setrika Profesional';
   String _bizPhone = '';
   String _customerKuponStr = '';
+  DateTime? _lastPrintTriggeredAt;
   TextEditingController _phoneCtrl = TextEditingController();
   List<Map<String, dynamic>> _orderUsages = [];
 
@@ -56,9 +58,10 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
     _loadOrderUsages();
 
     // Auto-print receipt directly upon opening screen if autoPrint is enabled
+    _lastPrintTriggeredAt = DateTime.now();
     if (widget.autoPrint) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        _printReceipt();
+        _printReceipt(fromAutoPrint: true);
       });
     }
   }
@@ -91,6 +94,7 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
     String kuponStr = '';
     try {
       final stats = await DatabaseHelper.instance.getCustomerFullStats(
+        customerId: widget.order.customerId,
         name: widget.order.customerName,
         phone: widget.order.customerPhone,
       );
@@ -119,7 +123,9 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
   Future<void> _calculateDuration() async {
     int maxDays = 0;
     for (var item in widget.order.items) {
+      if (!mounted) return;
       final trans = await _transRepo.getTransaction(item.itemId);
+      if (!mounted) return;
       if (trans != null && trans.durationDays != null) {
         if (trans.durationDays! > maxDays) {
           maxDays = trans.durationDays!;
@@ -133,11 +139,23 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
     }
   }
 
-  Future<void> _printReceipt() async {
+  Future<void> _printReceipt({bool fromAutoPrint = false, bool fromShortcut = false}) async {
     if (_isPrinting) return;
+    final now = DateTime.now();
+    // Guard against double-Enter immediately after checkout auto-print or rapid shortcut repeat
+    if (!fromAutoPrint && fromShortcut && _lastPrintTriggeredAt != null) {
+      if (now.difference(_lastPrintTriggeredAt!).inMilliseconds < 2500) {
+        return;
+      }
+    }
+    _lastPrintTriggeredAt = now;
     setState(() => _isPrinting = true);
     try {
-      final success = await PrinterService.printOrder(widget.order);
+      final effectiveOrder = widget.order.copyWith(
+        isPaid: widget.isPaid || widget.order.isPaid,
+        paidAmount: widget.paidAmount > 0 ? widget.paidAmount : widget.order.paidAmount,
+      );
+      final success = await PrinterService.printOrder(effectiveOrder);
       if (mounted) {
         if (success) {
           Globals.showSuccessSnackBar('Nota #${widget.order.id} berhasil dicetak ke printer kasir.');
@@ -155,6 +173,7 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
   }
 
   Future<void> _sendWhatsAppReceipt() async {
+    if (_isSendingWa) return;
     final targetPhone = _phoneCtrl.text.trim();
     if (targetPhone.isEmpty) {
       Globals.showErrorSnackBar('Nomor WhatsApp pelanggan belum dimasukkan.');
@@ -182,6 +201,8 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
         paidAmount: widget.paidAmount,
         isPaid: widget.order.isPaid,
         customerKuponStr: _customerKuponStr.isNotEmpty ? _customerKuponStr : null,
+        cashReceived: widget.order.cashReceived,
+        changeAmount: widget.order.changeAmount,
       );
 
       final res = await MachineStatusService.instance.sendCustomWa(
@@ -219,7 +240,7 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
 
     return CallbackShortcuts(
       bindings: {
-        const SingleActivator(LogicalKeyboardKey.enter): _printReceipt,
+        const SingleActivator(LogicalKeyboardKey.enter): () => _printReceipt(fromShortcut: true),
         const SingleActivator(LogicalKeyboardKey.keyW, control: true): _sendWhatsAppReceipt,
         const SingleActivator(LogicalKeyboardKey.f1): _newOrder,
         const SingleActivator(LogicalKeyboardKey.escape): _finishAndReturn,
@@ -300,45 +321,51 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
             child: const Icon(Icons.check_circle_rounded, color: StyleConstants.successColor, size: 20),
           ),
           const SizedBox(width: 12),
-          Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  const Text(
-                    'Pesanan Tercatat: ',
-                    style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800, color: StyleConstants.textHeading),
-                  ),
-                  Text(
-                    '#TRX-${widget.order.id}',
-                    style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w900, color: StyleConstants.primaryColor),
-                  ),
-                  const SizedBox(width: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: widget.isPaid ? StyleConstants.statusSuccessBg : StyleConstants.statusWarningBg,
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      widget.isPaid ? 'LUNAS' : 'CICILAN',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w900,
-                        color: widget.isPaid ? StyleConstants.statusSuccessText : StyleConstants.statusWarningText,
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Flexible(
+                      child: Text(
+                        'Pesanan Tercatat: ',
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800, color: StyleConstants.textHeading),
                       ),
                     ),
-                  ),
-                ],
-              ),
-              Text(
-                'Pelanggan: ${widget.order.customerName} • ${DateFormat('dd MMM yyyy, HH:mm').format(widget.order.orderDate)}',
-                style: const TextStyle(fontSize: 11.5, color: StyleConstants.textMuted, fontWeight: FontWeight.w500),
-              ),
-            ],
+                    Text(
+                      '#TRX-${widget.order.id}',
+                      style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w900, color: StyleConstants.primaryColor),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: widget.isPaid ? StyleConstants.statusSuccessBg : StyleConstants.statusWarningBg,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        widget.isPaid ? 'LUNAS' : 'CICILAN',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w900,
+                          color: widget.isPaid ? StyleConstants.statusSuccessText : StyleConstants.statusWarningText,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                Text(
+                  'Pelanggan: ${widget.order.customerName} • ${DateFormat('dd MMM yyyy, HH:mm').format(widget.order.orderDate)}',
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11.5, color: StyleConstants.textMuted, fontWeight: FontWeight.w500),
+                ),
+              ],
+            ),
           ),
-          const Spacer(),
+          const SizedBox(width: 12),
 
           // Shortcut Badges Help
           Row(
@@ -608,7 +635,11 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
                                 ],
                               ),
                               Text(
-                                isGratis ? '@ Rp 0 (Gratis)' : '@ ${formatRp(item.price)}',
+                                isGratis
+                                    ? '@ Rp 0 (Gratis)'
+                                    : (Order.isPreMultipliedGosokOrder(widget.order)
+                                        ? '${item.quantity} kg'
+                                        : '@ ${formatRp(item.price)}'),
                                 style: TextStyle(
                                   fontSize: 11,
                                   color: isGratis ? const Color(0xFFD97706) : StyleConstants.textMuted,
@@ -621,7 +652,7 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
                         Expanded(
                           flex: 2,
                           child: Text(
-                            '${item.quantity}x',
+                            Order.isPreMultipliedGosokOrder(widget.order) ? '1x' : '${item.quantity}x',
                             textAlign: TextAlign.center,
                             style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5, color: StyleConstants.textBody),
                           ),
@@ -629,7 +660,7 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
                         Expanded(
                           flex: 3,
                           child: Text(
-                            isGratis ? 'Rp 0' : formatRp(item.price * item.quantity),
+                            isGratis ? 'Rp 0' : formatRp(widget.order.effectiveItemSubtotal(item)),
                             textAlign: TextAlign.right,
                             style: TextStyle(
                               fontWeight: FontWeight.w800,
@@ -648,32 +679,69 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
                 const SizedBox(height: 12),
 
                 // Grand Totals & Payment Breakdown
-                _buildReceiptRow(
-                  'Total Tagihan (Grand Total)',
-                  formatRp(widget.order.totalAmount),
-                  isBold: true,
-                  fontSize: 14,
-                  valueColor: StyleConstants.textHeading,
+                Builder(
+                  builder: (context) {
+                    final paymentSummary = ReceiptPaymentHelper.fromOrder(
+                      widget.order,
+                      paidAmountOverride: widget.paidAmount > 0 ? widget.paidAmount : null,
+                      isPaidOverride: widget.isPaid || widget.order.isPaid,
+                    );
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _buildReceiptRow(
+                          '${ReceiptPaymentHelper.labelTotalTagihan} (Grand Total)',
+                          formatRp(paymentSummary.totalTagihan),
+                          isBold: true,
+                          fontSize: 14,
+                          valueColor: StyleConstants.textHeading,
+                        ),
+                        const SizedBox(height: 4),
+                        _buildReceiptRow(
+                          ReceiptPaymentHelper.labelUangBayar,
+                          formatRp(paymentSummary.uangBayar),
+                          isBold: true,
+                          fontSize: 13,
+                          valueColor: paymentSummary.uangBayar > 0
+                              ? StyleConstants.successColor
+                              : StyleConstants.textMuted,
+                        ),
+                        const SizedBox(height: 4),
+                        _buildReceiptRow(
+                          ReceiptPaymentHelper.labelUangKembalian,
+                          formatRp(paymentSummary.uangKembalian),
+                          isBold: true,
+                          fontSize: 13.5,
+                          valueColor: paymentSummary.uangKembalian > 0
+                              ? const Color(0xFFD97706)
+                              : StyleConstants.textMuted,
+                        ),
+                        if (!paymentSummary.isLunas &&
+                            paymentSummary.paidAmount > 0 &&
+                            paymentSummary.paidAmount != paymentSummary.uangBayar) ...[
+                          const SizedBox(height: 4),
+                          _buildReceiptRow(
+                            'Terhitung Dibayar (DP)',
+                            formatRp(paymentSummary.paidAmount),
+                            isBold: true,
+                            fontSize: 12.5,
+                            valueColor: StyleConstants.successColor,
+                          ),
+                        ],
+                        if (sisaTagihan > 0) ...[
+                          const SizedBox(height: 4),
+                          _buildReceiptRow(
+                            'Sisa Tagihan (Piutang)',
+                            formatRp(sisaTagihan),
+                            isBold: true,
+                            fontSize: 13,
+                            valueColor: StyleConstants.dangerColor,
+                          ),
+                        ],
+                      ],
+                    );
+                  },
                 ),
-                const SizedBox(height: 4),
-                _buildReceiptRow(
-                  'Telah Dibayar (Kasir)',
-                  formatRp(widget.paidAmount),
-                  isBold: true,
-                  fontSize: 13,
-                  valueColor: StyleConstants.successColor,
-                ),
-
-                if (sisaTagihan > 0) ...[
-                  const SizedBox(height: 4),
-                  _buildReceiptRow(
-                    'Sisa Tagihan (Piutang)',
-                    formatRp(sisaTagihan),
-                    isBold: true,
-                    fontSize: 13,
-                    valueColor: StyleConstants.dangerColor,
-                  ),
-                ],
 
                 if (_customerKuponStr.isNotEmpty) ...[
                   const SizedBox(height: 10),
@@ -783,20 +851,26 @@ class _ReceiptScreenState extends State<ReceiptScreen> {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: fontSize,
-              color: StyleConstants.textMuted,
-              fontWeight: FontWeight.w600,
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: fontSize,
+                color: StyleConstants.textMuted,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: fontSize,
-              fontWeight: isBold ? FontWeight.w900 : FontWeight.w700,
-              color: valueColor ?? StyleConstants.textHeading,
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              value,
+              textAlign: TextAlign.right,
+              style: TextStyle(
+                fontSize: fontSize,
+                fontWeight: isBold ? FontWeight.w900 : FontWeight.w700,
+                color: valueColor ?? StyleConstants.textHeading,
+              ),
             ),
           ),
         ],

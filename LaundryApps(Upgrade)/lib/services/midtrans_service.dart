@@ -158,7 +158,7 @@ class MidtransService {
           'Content-Type': 'application/json',
           'Authorization': 'Basic $auth',
         },
-      );
+      ).timeout(const Duration(seconds: 8));
 
       print('Status check response: ${response.statusCode}');
       print('Status check body: ${response.body}');

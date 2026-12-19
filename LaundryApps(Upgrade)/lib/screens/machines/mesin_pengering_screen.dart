@@ -80,6 +80,7 @@ class _MesinPengeringScreenState extends State<MesinPengeringScreen> {
   Future<void> _saveCustomOrder() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList('machines_order_pengering', _customOrder);
+    await _db.reorderMachinesByNames('pengering', _customOrder);
   }
 
   Future<void> _loadSavedMachines() async {
@@ -248,10 +249,14 @@ class _MesinPengeringScreenState extends State<MesinPengeringScreen> {
                 final model = _savedMachines.firstWhere((m) => m.name == entityId);
                 final updated = MachineModel(
                   id: model.id,
-                  name: model.name,
+                  name: newTitle,
                   url: model.url,
                   machineType: model.machineType,
-                  key: newTitle,
+                  key: model.key,
+                  sortOrder: model.sortOrder,
+                  provider: model.provider,
+                  externalId: model.externalId,
+                  isActive: model.isActive,
                   createdAt: model.createdAt,
                 );
                 await _db.updateMachine(updated);

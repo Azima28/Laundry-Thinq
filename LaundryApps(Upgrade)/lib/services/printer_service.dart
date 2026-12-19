@@ -1,6 +1,8 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:print_bluetooth_thermal/print_bluetooth_thermal.dart';
@@ -12,7 +14,10 @@ import 'package:permission_handler/permission_handler.dart';
 import '../database/models/order_model.dart';
 import '../database/models/database_helper.dart';
 import '../utils/currency_format.dart';
+import '../utils/escpos_receipt_builder.dart';
 import '../utils/tub_note_helper.dart';
+import '../utils/receipt_payment_helper.dart';
+import 'machine_status_service.dart';
 
 class ReceiptLayoutConfig {
   final double pageWidthMm;
@@ -93,7 +98,24 @@ class ReceiptLayoutConfig {
   }
 }
 
+class _OrderReceiptMetadata {
+  final String pickupDateStr;
+  final List<Map<String, dynamic>> usageRows;
+  final String customerKuponStr;
+
+  const _OrderReceiptMetadata({
+    required this.pickupDateStr,
+    required this.usageRows,
+    required this.customerKuponStr,
+  });
+}
+
 class PrinterService {
+  /// Optional test hook to intercept USB RAW ESC/POS transmissions without touching Windows Spooler.
+  @visibleForTesting
+  static Future<bool> Function(String printerName, Uint8List bytes, String docName)?
+      rawUsbSenderForTesting;
+
   /// Request necessary permissions for Bluetooth printing on Android.
   static Future<bool> requestPermissions() async {
     if (Platform.isAndroid) {
@@ -123,6 +145,79 @@ class PrinterService {
     } catch (e) {
       debugPrint('[PrinterService] Error listing USB/System printers: $e');
       return [];
+    }
+  }
+
+  /// Determines whether USB printing should use the fast native RAW ESC/POS path.
+  static bool shouldUseRawEscPosUsb({
+    required String printMode,
+    required String printerName,
+    bool? isWindowsOverride,
+  }) {
+    final isWin = isWindowsOverride ?? Platform.isWindows;
+    if (!isWin) return false;
+    if (EscPosReceiptBuilder.normalizePrintMode(printMode) !=
+        EscPosReceiptBuilder.modeRawEscPos) {
+      return false;
+    }
+    if (EscPosReceiptBuilder.isVirtualNonEscPosPrinter(printerName)) {
+      return false;
+    }
+    return true;
+  }
+
+  static bool _lastRawUsbTimedOut = false;
+
+  /// Sends raw ESC/POS bytes directly to a Windows USB printer via local Rust backend (`winspool.drv`).
+  static Future<bool> sendRawEscPosUsb({
+    required String printerName,
+    required Uint8List bytes,
+    String docName = 'SmartLaundry ESC/POS',
+  }) async {
+    _lastRawUsbTimedOut = false;
+    if (printerName.trim().isEmpty || bytes.isEmpty) return false;
+    final hook = rawUsbSenderForTesting;
+    if (hook != null) {
+      return await hook(printerName, bytes, docName);
+    }
+    try {
+      final base = MachineStatusService.instance.dashboardUrl;
+      final cleanBase = base.endsWith('/') ? base.substring(0, base.length - 1) : base;
+      final uri = Uri.parse('$cleanBase/api/printer/raw-usb');
+      final resp = await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: json.encode({
+              'printer_name': printerName,
+              'doc_name': docName,
+              'data_base64': base64Encode(bytes),
+            }),
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (resp.statusCode == 200) {
+        final decoded = json.decode(resp.body);
+        if (decoded is Map && decoded['success'] == true) {
+          debugPrint(
+            '[PrinterService] RAW ESC/POS sent (${decoded['bytes_written']} bytes) -> $printerName',
+          );
+          return true;
+        }
+      }
+      debugPrint(
+        '[PrinterService] RAW USB HTTP ${resp.statusCode}: ${resp.body}',
+      );
+      return false;
+    } catch (e) {
+      if (e.toString().contains('TimeoutException')) {
+        // Spooler may have already accepted the RAW ESC/POS job; mark timed out to prevent duplicate PDF print.
+        _lastRawUsbTimedOut = true;
+        debugPrint('[PrinterService] RAW USB send timed out (skipping PDF fallback to avoid double print): $e');
+      } else {
+        debugPrint('[PrinterService] RAW USB send failed (will fallback to PDF): $e');
+      }
+      return false;
     }
   }
 
@@ -186,6 +281,22 @@ class PrinterService {
     return prefs.getString('printer_connection_type') ?? 'usb';
   }
 
+  /// Get active USB print mode (`escpos_raw` or `pdf_graphic`)
+  static Future<String> getUsbPrintMode() async {
+    final prefs = await SharedPreferences.getInstance();
+    return EscPosReceiptBuilder.normalizePrintMode(
+      prefs.getString('printer_usb_mode'),
+    );
+  }
+
+  /// Get active speed preset (`turbo`, `fast`, or `normal`)
+  static Future<String> getSpeedPreset() async {
+    final prefs = await SharedPreferences.getInstance();
+    return EscPosReceiptBuilder.normalizeSpeedPreset(
+      prefs.getString('printer_speed_preset'),
+    );
+  }
+
   /// Main Print Order Method: Dispatches to USB or Bluetooth based on settings
   static Future<bool> printOrder(Order order) async {
     final prefs = await SharedPreferences.getInstance();
@@ -228,6 +339,73 @@ class PrinterService {
     }
   }
 
+  static Future<Printer?> _resolveUsbPrinter(String targetPrinterName) async {
+    final printers = await Printing.listPrinters();
+    if (printers.isEmpty) {
+      debugPrint('[PrinterService] Tidak ada printer terdeteksi di Windows.');
+      return null;
+    }
+
+    if (targetPrinterName.isNotEmpty) {
+      try {
+        return printers.firstWhere((p) => p.name == targetPrinterName);
+      } catch (_) {}
+    }
+
+    return printers.firstWhere((p) => p.isDefault, orElse: () => printers.first);
+  }
+
+  static Future<_OrderReceiptMetadata> _collectOrderReceiptMetadata(Order order) async {
+    int maxDays = 0;
+    final db = DatabaseHelper.instance;
+    for (var item in order.items) {
+      final trans = await db.getTransaction(item.itemId);
+      if (trans != null && trans.durationDays != null && trans.durationDays! > maxDays) {
+        maxDays = trans.durationDays!;
+      }
+    }
+
+    String pickupDateStr = '';
+    if (maxDays > 0) {
+      final pickup = order.orderDate.add(Duration(days: maxDays));
+      pickupDateStr = DateFormat('dd/MM/yyyy HH:mm').format(pickup);
+    }
+
+    List<Map<String, dynamic>> usageRows = const [];
+    try {
+      final sqlDb = await db.database;
+      usageRows = await sqlDb.query(
+        'machine_usage_history',
+        where: 'order_id = ?',
+        whereArgs: [order.id],
+        orderBy: 'started_at ASC',
+      );
+    } catch (_) {}
+
+    String customerKuponStr = '';
+    try {
+      final stats = await db.getCustomerFullStats(
+        customerId: order.customerId,
+        name: order.customerName,
+        phone: order.customerPhone,
+      );
+      if (stats['loyalty_enabled'] == true && order.customerName.isNotEmpty) {
+        final activeKupon = stats['wash_count_active'] ?? 0;
+        final threshold = stats['loyalty_threshold'] ?? 5;
+        final canClaim = activeKupon >= threshold && threshold > 0;
+        customerKuponStr = canClaim
+            ? '$activeKupon / $threshold (Kamu bisa claim gratis cuci)'
+            : '$activeKupon / $threshold';
+      }
+    } catch (_) {}
+
+    return _OrderReceiptMetadata(
+      pickupDateStr: pickupDateStr,
+      usageRows: usageRows,
+      customerKuponStr: customerKuponStr,
+    );
+  }
+
   /// Prints a laundry machine label to USB / Windows System Printer directly
   static Future<bool> _printMachineLabelUsb({
     required String machineName,
@@ -240,21 +418,39 @@ class PrinterService {
       final prefs = await SharedPreferences.getInstance();
       final targetPrinterName = prefs.getString('printer_usb_name') ?? '';
       final receiptWidth = prefs.getInt('receipt_width') ?? 58;
+      final printMode = EscPosReceiptBuilder.normalizePrintMode(
+        prefs.getString('printer_usb_mode'),
+      );
+      final speedPreset = EscPosReceiptBuilder.normalizeSpeedPreset(
+        prefs.getString('printer_speed_preset'),
+      );
+      final autoCut = prefs.getBool('printer_auto_cut') ?? true;
 
-      final printers = await Printing.listPrinters();
-      if (printers.isEmpty) {
-        debugPrint('[PrinterService] Tidak ada printer terdeteksi di Windows.');
-        return false;
+      final selectedPrinter = await _resolveUsbPrinter(targetPrinterName);
+      if (selectedPrinter == null) return false;
+
+      if (shouldUseRawEscPosUsb(
+        printMode: printMode,
+        printerName: selectedPrinter.name,
+      )) {
+        final rawBytes = EscPosReceiptBuilder.buildMachineLabelBytes(
+          machineName: machineName,
+          customerName: customerName,
+          serviceType: serviceType,
+          date: date,
+          note: note,
+          receiptWidth: receiptWidth,
+          speedPreset: speedPreset,
+          printerName: selectedPrinter.name,
+          autoCut: autoCut,
+        );
+        final sent = await sendRawEscPosUsb(
+          printerName: selectedPrinter.name,
+          bytes: rawBytes,
+          docName: 'Label_${machineName}_$customerName',
+        );
+        if (sent) return true;
       }
-
-      Printer? selectedPrinter;
-      if (targetPrinterName.isNotEmpty) {
-        try {
-          selectedPrinter = printers.firstWhere((p) => p.name == targetPrinterName);
-        } catch (_) {}
-      }
-
-      selectedPrinter ??= printers.firstWhere((p) => p.isDefault, orElse: () => printers.first);
 
       final config = ReceiptLayoutConfig.forWidth(receiptWidth);
       final pageFormat = PdfPageFormat(
@@ -276,14 +472,12 @@ class PrinterService {
         pageFormat: pageFormat,
       );
 
-      final result = await Printing.directPrintPdf(
+      return await Printing.directPrintPdf(
         printer: selectedPrinter,
         onLayout: (format) => pdfBytes,
         name: 'Label_${machineName}_$customerName',
         format: pageFormat,
       );
-
-      return result;
     } catch (e) {
       debugPrint('[PrinterService] Error printing machine label via USB: $e');
       return false;
@@ -415,6 +609,12 @@ class PrinterService {
   }) async {
     final prefs = await SharedPreferences.getInstance();
     final address = prefs.getString('printer_mac') ?? prefs.getString('printer_bt_address') ?? '';
+    final btName = prefs.getString('printer_name') ?? '';
+    final receiptWidth = prefs.getInt('receipt_width') ?? 58;
+    final speedPreset = EscPosReceiptBuilder.normalizeSpeedPreset(
+      prefs.getString('printer_speed_preset'),
+    );
+    final autoCut = prefs.getBool('printer_auto_cut') ?? true;
     if (address.isEmpty) return false;
 
     bool connected = await PrintBluetoothThermal.connectionStatus;
@@ -424,54 +624,17 @@ class PrinterService {
     }
 
     try {
-      final dateStr = DateFormat('dd MMM').format(date);
-      List<int> bytes = [];
-
-      // Init printer
-      bytes += [0x1B, 0x40];
-
-      // Border top
-      bytes += [0x1B, 0x61, 0x01]; // Center
-      bytes += '================================\n'.codeUnits;
-
-      // Machine Name Left
-      bytes += [0x1B, 0x61, 0x00]; // Left
-      bytes += [0x1B, 0x45, 0x01]; // Bold
-      bytes += '$machineName\n\n'.codeUnits;
-      bytes += [0x1B, 0x45, 0x00];
-
-      // Customer Name Center Double Size
-      bytes += [0x1B, 0x61, 0x01]; // Center
-      bytes += [0x1D, 0x21, 0x11]; // Double height & width
-      bytes += [0x1B, 0x45, 0x01]; // Bold
-      bytes += '${customerName.toUpperCase()}\n'.codeUnits;
-      bytes += [0x1D, 0x21, 0x00]; // Normal size
-      bytes += '----------------\n'.codeUnits;
-
-      // Service Type Center Bold
-      bytes += [0x1B, 0x45, 0x01];
-      bytes += '$serviceType\n'.codeUnits;
-      bytes += [0x1B, 0x45, 0x00];
-
-      if (note != null && note.trim().isNotEmpty) {
-        bytes += 'Catatan: ${note.trim()}\n'.codeUnits;
-      }
-      bytes += '\n'.codeUnits;
-
-      // Date Right
-      bytes += [0x1B, 0x61, 0x02]; // Right
-      bytes += [0x1B, 0x45, 0x01];
-      bytes += '$dateStr\n'.codeUnits;
-      bytes += [0x1B, 0x45, 0x00];
-
-      // Border bottom
-      bytes += [0x1B, 0x61, 0x01]; // Center
-      bytes += '================================\n'.codeUnits;
-
-      // Feed & cut
-      bytes += '\n\n\n'.codeUnits;
-      bytes += [0x1D, 0x56, 0x00];
-
+      final bytes = EscPosReceiptBuilder.buildMachineLabelBytes(
+        machineName: machineName,
+        customerName: customerName,
+        serviceType: serviceType,
+        date: date,
+        note: note,
+        receiptWidth: receiptWidth,
+        speedPreset: speedPreset,
+        printerName: btName,
+        autoCut: autoCut,
+      );
       return await PrintBluetoothThermal.writeBytes(bytes);
     } catch (e) {
       debugPrint('[PrinterService] Bluetooth Label Exception: $e');
@@ -485,26 +648,48 @@ class PrinterService {
       final prefs = await SharedPreferences.getInstance();
       final targetPrinterName = prefs.getString('printer_usb_name') ?? '';
       final receiptWidth = prefs.getInt('receipt_width') ?? 58;
+      final printMode = EscPosReceiptBuilder.normalizePrintMode(
+        prefs.getString('printer_usb_mode'),
+      );
+      final speedPreset = EscPosReceiptBuilder.normalizeSpeedPreset(
+        prefs.getString('printer_speed_preset'),
+      );
+      final autoCut = prefs.getBool('printer_auto_cut') ?? true;
       final businessName = prefs.getString('biz_name') ?? 'Smart Laundry';
       final businessAddress = prefs.getString('biz_address') ?? 'Jl. Raya Utama No. 8';
       final businessPhone = prefs.getString('biz_phone') ?? '08123456789';
       final footerNote = prefs.getString('biz_footer') ?? 'Terima kasih telah mencuci di Smart Laundry!';
 
-      final printers = await Printing.listPrinters();
-      if (printers.isEmpty) {
-        debugPrint('[PrinterService] Tidak ada printer terdeteksi di Windows.');
-        return false;
-      }
+      final selectedPrinter = await _resolveUsbPrinter(targetPrinterName);
+      if (selectedPrinter == null) return false;
 
-      Printer? selectedPrinter;
-      if (targetPrinterName.isNotEmpty) {
-        try {
-          selectedPrinter = printers.firstWhere((p) => p.name == targetPrinterName);
-        } catch (_) {}
-      }
+      final meta = await _collectOrderReceiptMetadata(order);
 
-      // Fallback to default printer or first available printer
-      selectedPrinter ??= printers.firstWhere((p) => p.isDefault, orElse: () => printers.first);
+      if (shouldUseRawEscPosUsb(
+        printMode: printMode,
+        printerName: selectedPrinter.name,
+      )) {
+        final rawBytes = EscPosReceiptBuilder.buildOrderReceiptBytes(
+          order: order,
+          businessName: businessName,
+          businessAddress: businessAddress,
+          businessPhone: businessPhone,
+          footerNote: footerNote,
+          receiptWidth: receiptWidth,
+          speedPreset: speedPreset,
+          printerName: selectedPrinter.name,
+          autoCut: autoCut,
+          pickupDateStr: meta.pickupDateStr,
+          usageRows: meta.usageRows,
+          customerKuponStr: meta.customerKuponStr,
+        );
+        final sent = await sendRawEscPosUsb(
+          printerName: selectedPrinter.name,
+          bytes: rawBytes,
+          docName: 'Nota_Laundry_${order.id}',
+        );
+        if (sent || _lastRawUsbTimedOut) return true;
+      }
 
       final config = ReceiptLayoutConfig.forWidth(receiptWidth);
       final pageFormat = PdfPageFormat(
@@ -524,16 +709,15 @@ class PrinterService {
         footerNote: footerNote,
         config: config,
         pageFormat: pageFormat,
+        meta: meta,
       );
 
-      final result = await Printing.directPrintPdf(
+      return await Printing.directPrintPdf(
         printer: selectedPrinter,
         onLayout: (format) => pdfBytes,
         name: 'Nota_Laundry_${order.id}',
         format: pageFormat,
       );
-
-      return result;
     } catch (e) {
       debugPrint('[PrinterService] Error printing via USB: $e');
       return false;
@@ -549,50 +733,19 @@ class PrinterService {
     required String footerNote,
     required ReceiptLayoutConfig config,
     required PdfPageFormat pageFormat,
+    required _OrderReceiptMetadata meta,
   }) async {
     final doc = pw.Document();
 
-    // Calculate Max Pickup Duration
-    int maxDays = 0;
-    final db = DatabaseHelper.instance;
-    for (var item in order.items) {
-      final trans = await db.getTransaction(item.itemId);
-      if (trans != null && trans.durationDays != null && trans.durationDays! > maxDays) {
-        maxDays = trans.durationDays!;
-      }
-    }
-
     final d = order.orderDate;
     final dateStr = DateFormat('dd/MM/yyyy HH:mm').format(d);
-    String pickupDateStr = '';
-    if (maxDays > 0) {
-      final pickup = d.add(Duration(days: maxDays));
-      pickupDateStr = DateFormat('dd/MM/yyyy HH:mm').format(pickup);
-    }
+    final pickupDateStr = meta.pickupDateStr;
+    final usageRows = meta.usageRows;
+    final customerKuponStr = meta.customerKuponStr;
 
-    final sqlDb = await db.database;
-    final List<Map<String, dynamic>> usageRows = await sqlDb.query(
-      'machine_usage_history',
-      where: 'order_id = ?',
-      whereArgs: [order.id],
-      orderBy: 'started_at ASC',
-    );
-
-    final bool isLunas = order.isPaid || order.paidAmount >= order.totalAmount;
-    final int sisaTagihan = order.totalAmount - order.paidAmount;
-
-    String customerKuponStr = '';
-    try {
-      final stats = await db.getCustomerFullStats(name: order.customerName, phone: order.customerPhone);
-      if (stats['loyalty_enabled'] == true && order.customerName.isNotEmpty) {
-        final activeKupon = stats['wash_count_active'] ?? 0;
-        final threshold = stats['loyalty_threshold'] ?? 5;
-        final canClaim = activeKupon >= threshold && threshold > 0;
-        customerKuponStr = canClaim
-            ? '$activeKupon / $threshold (Kamu bisa claim gratis cuci)'
-            : '$activeKupon / $threshold';
-      }
-    } catch (_) {}
+    final paymentSummary = ReceiptPaymentHelper.fromOrder(order);
+    final bool isLunas = paymentSummary.isLunas;
+    final int sisaTagihan = paymentSummary.sisaTagihan;
 
     doc.addPage(
       pw.Page(
@@ -677,8 +830,9 @@ class PrinterService {
 
               // 3. Daftar Item
               ...order.items.map((item) {
+                final bool isLegacyGosok = Order.isPreMultipliedGosokOrder(order);
                 final priceFormatted = formatRp(item.price);
-                final subtotal = formatRp(item.price * item.quantity);
+                final subtotal = formatRp(order.effectiveItemSubtotal(item));
                 return pw.Padding(
                   padding: const pw.EdgeInsets.symmetric(vertical: 2.0),
                   child: pw.Column(
@@ -700,7 +854,7 @@ class PrinterService {
                         ],
                       ),
                       pw.Text(
-                        '${item.quantity} x $priceFormatted',
+                        isLegacyGosok ? '${item.quantity} kg' : '${item.quantity} x $priceFormatted',
                         style: pw.TextStyle(fontSize: config.smallTextSize, color: PdfColors.grey800),
                       ),
                       if (TubNoteHelper.cleanCustomerNote(item.note).isNotEmpty)
@@ -724,24 +878,48 @@ class PrinterService {
                   pw.Text(formatRp(order.totalAmount), style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: config.totalTextSize)),
                 ],
               ),
-              pw.SizedBox(height: 4),
+              pw.SizedBox(height: 3),
+              if (order.paymentMethod.isNotEmpty) ...[
+                pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  children: [
+                    pw.Text('Metode Bayar:', style: pw.TextStyle(fontSize: config.smallTextSize)),
+                    pw.Text(order.paymentMethod.toUpperCase(), style: pw.TextStyle(fontSize: config.smallTextSize, fontWeight: pw.FontWeight.bold)),
+                  ],
+                ),
+                pw.SizedBox(height: 2),
+              ],
+              pw.Row(
+                mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                children: [
+                  pw.Text('${ReceiptPaymentHelper.labelUangBayar}:', style: pw.TextStyle(fontSize: config.smallTextSize)),
+                  pw.Text(
+                    formatRp(paymentSummary.uangBayar),
+                    style: pw.TextStyle(fontSize: config.smallTextSize, fontWeight: pw.FontWeight.bold),
+                  ),
+                ],
+              ),
+              pw.SizedBox(height: 2),
+              pw.Row(
+                mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                children: [
+                  pw.Text('${ReceiptPaymentHelper.labelUangKembalian}:', style: pw.TextStyle(fontSize: config.smallTextSize, fontWeight: pw.FontWeight.bold)),
+                  pw.Text(
+                    formatRp(paymentSummary.uangKembalian),
+                    style: pw.TextStyle(fontSize: config.smallTextSize, fontWeight: pw.FontWeight.bold),
+                  ),
+                ],
+              ),
+              pw.SizedBox(height: 2),
               if (isLunas) ...[
                 pw.Row(
                   mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                   children: [
-                    pw.Text('Metode: ${order.paymentMethod.toUpperCase()}', style: pw.TextStyle(fontSize: config.smallTextSize)),
-                    pw.Text('STATUS: LUNAS', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: config.sectionTitleSize, color: PdfColors.green900)),
+                    pw.Text('Status:', style: pw.TextStyle(fontSize: config.smallTextSize)),
+                    pw.Text('LUNAS', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: config.sectionTitleSize, color: PdfColors.green900)),
                   ],
                 ),
               ] else if (order.paidAmount > 0) ...[
-                pw.Row(
-                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                  children: [
-                    pw.Text('Telah Dibayar (DP):', style: pw.TextStyle(fontSize: config.smallTextSize)),
-                    pw.Text(formatRp(order.paidAmount), style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: config.smallTextSize)),
-                  ],
-                ),
-                pw.SizedBox(height: 2),
                 pw.Row(
                   mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                   children: [
@@ -796,9 +974,16 @@ class PrinterService {
   static Future<bool> _printOrderBluetooth(Order order) async {
     final prefs = await SharedPreferences.getInstance();
     final address = prefs.getString('printer_mac') ?? prefs.getString('printer_bt_address') ?? '';
+    final btName = prefs.getString('printer_name') ?? '';
+    final receiptWidth = prefs.getInt('receipt_width') ?? 58;
+    final speedPreset = EscPosReceiptBuilder.normalizeSpeedPreset(
+      prefs.getString('printer_speed_preset'),
+    );
+    final autoCut = prefs.getBool('printer_auto_cut') ?? true;
     final businessName = prefs.getString('biz_name') ?? prefs.getString('business_name') ?? 'Smart Laundry';
     final businessAddress = prefs.getString('biz_address') ?? prefs.getString('business_address') ?? '';
     final businessPhone = prefs.getString('biz_phone') ?? prefs.getString('business_phone') ?? '';
+    final footerNote = prefs.getString('biz_footer') ?? 'Terima kasih telah mencuci di Smart Laundry!';
 
     if (address.isEmpty) return false;
 
@@ -810,120 +995,21 @@ class PrinterService {
     }
 
     try {
-      List<int> bytes = [];
-
-      // Init printer
-      bytes += [0x1B, 0x40];
-
-      // Center alignment
-      bytes += [0x1B, 0x61, 0x01];
-      bytes += '$businessName\n'.codeUnits;
-      if (businessAddress.isNotEmpty) bytes += '$businessAddress\n'.codeUnits;
-      if (businessPhone.isNotEmpty) bytes += 'Tel: $businessPhone\n'.codeUnits;
-
-      // Left alignment
-      bytes += [0x1B, 0x61, 0x00];
-      bytes += '--------------------------------\n'.codeUnits;
-
-      // Order info
-      bytes += 'Order: #${order.id}\n'.codeUnits;
-      bytes += 'Nama: ${order.customerName}\n'.codeUnits;
-
-      final d = order.orderDate;
-      final dateStr = '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
-      final timeStr = '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
-      bytes += 'Tgl Pesan: $dateStr $timeStr\n'.codeUnits;
-
-      // Calculate max duration for pickup date
-      int maxDays = 0;
-      final db = DatabaseHelper.instance;
-      for (var item in order.items) {
-        final trans = await db.getTransaction(item.itemId);
-        if (trans != null && trans.durationDays != null) {
-          if (trans.durationDays! > maxDays) {
-            maxDays = trans.durationDays!;
-          }
-        }
-      }
-
-      if (maxDays > 0) {
-        final pickup = d.add(Duration(days: maxDays));
-        final pDateStr = '${pickup.year}-${pickup.month.toString().padLeft(2, '0')}-${pickup.day.toString().padLeft(2, '0')}';
-        final pTimeStr = '${pickup.hour.toString().padLeft(2, '0')}:${pickup.minute.toString().padLeft(2, '0')}';
-        bytes += [0x1B, 0x45, 0x01]; // Bold on
-        bytes += 'Tgl Ambil: $pDateStr $pTimeStr\n'.codeUnits;
-        bytes += [0x1B, 0x45, 0x00]; // Bold off
-      }
-
-      bytes += '--------------------------------\n'.codeUnits;
-
-      // Items
-      for (var item in order.items) {
-        final name = item.itemName.length > 16 ? item.itemName.substring(0, 16) : item.itemName;
-        final priceFormatted = formatNumber(item.price);
-        final line = '$name  ${item.quantity} x $priceFormatted\n';
-        bytes += line.codeUnits;
-        if (item.note != null && item.note!.isNotEmpty) {
-          bytes += '  * ${item.note}\n'.codeUnits;
-        }
-      }
-
-      bytes += '--------------------------------\n'.codeUnits;
-
-      // Bold on for total
-      bytes += [0x1B, 0x45, 0x01];
-      bytes += 'Total: ${formatRp(order.totalAmount)}\n'.codeUnits;
-      bytes += [0x1B, 0x45, 0x00]; // Bold off
-
-      final bool isLunas = order.isPaid || order.paidAmount >= order.totalAmount;
-      final int sisaTagihan = order.totalAmount - order.paidAmount;
-
-      if (isLunas) {
-        bytes += 'Metode: ${order.paymentMethod}\n'.codeUnits;
-        bytes += [0x1B, 0x45, 0x01]; // Bold on
-        bytes += 'Status: LUNAS\n'.codeUnits;
-        bytes += [0x1B, 0x45, 0x00]; // Bold off
-      } else if (order.paidAmount > 0) {
-        bytes += 'Telah Dibayar: ${formatRp(order.paidAmount)}\n'.codeUnits;
-        bytes += [0x1B, 0x45, 0x01]; // Bold on
-        bytes += 'Status: BELUM LUNAS\n'.codeUnits;
-        bytes += 'Sisa Tagihan: ${formatRp(sisaTagihan)}\n'.codeUnits;
-        bytes += [0x1B, 0x45, 0x00]; // Bold off
-      } else {
-        bytes += [0x1B, 0x45, 0x01]; // Bold on
-        bytes += 'Status: BELUM BAYAR\n'.codeUnits;
-        bytes += 'Tagihan: ${formatRp(sisaTagihan)}\n'.codeUnits;
-        bytes += [0x1B, 0x45, 0x00]; // Bold off
-      }
-
-      String btKuponStr = '';
-      try {
-        final stats = await DatabaseHelper.instance.getCustomerFullStats(name: order.customerName, phone: order.customerPhone);
-        if (stats['loyalty_enabled'] == true && order.customerName.isNotEmpty) {
-          final activeKupon = stats['wash_count_active'] ?? 0;
-          final threshold = stats['loyalty_threshold'] ?? 5;
-          final canClaim = activeKupon >= threshold && threshold > 0;
-          btKuponStr = canClaim
-              ? '$activeKupon / $threshold (Kamu bisa claim gratis cuci)'
-              : '$activeKupon / $threshold';
-        }
-      } catch (_) {}
-
-      if (btKuponStr.isNotEmpty) {
-        bytes += '--------------------------------\n'.codeUnits;
-        bytes += 'Kupon Cuci: $btKuponStr\n'.codeUnits;
-      }
-
-      bytes += '--------------------------------\n'.codeUnits;
-
-      // Center alignment
-      bytes += [0x1B, 0x61, 0x01];
-      bytes += 'Terima kasih telah berbelanja!\n'.codeUnits;
-
-      // Feed and cut
-      bytes += '\n\n\n'.codeUnits;
-      bytes += [0x1D, 0x56, 0x00];
-
+      final meta = await _collectOrderReceiptMetadata(order);
+      final bytes = EscPosReceiptBuilder.buildOrderReceiptBytes(
+        order: order,
+        businessName: businessName,
+        businessAddress: businessAddress,
+        businessPhone: businessPhone,
+        footerNote: footerNote,
+        receiptWidth: receiptWidth,
+        speedPreset: speedPreset,
+        printerName: btName,
+        autoCut: autoCut,
+        pickupDateStr: meta.pickupDateStr,
+        usageRows: meta.usageRows,
+        customerKuponStr: meta.customerKuponStr,
+      );
       return await PrintBluetoothThermal.writeBytes(bytes);
     } catch (e) {
       debugPrint('[PrinterService] Bluetooth Exception: $e');
@@ -939,20 +1025,41 @@ class PrinterService {
     final businessAddress = prefs.getString('biz_address') ?? 'Jl. Raya Utama No. 8';
     final businessPhone = prefs.getString('biz_phone') ?? '08123456789';
     final receiptWidth = prefs.getInt('receipt_width') ?? 58;
+    final printMode = EscPosReceiptBuilder.normalizePrintMode(
+      prefs.getString('printer_usb_mode'),
+    );
+    final speedPreset = EscPosReceiptBuilder.normalizeSpeedPreset(
+      prefs.getString('printer_speed_preset'),
+    );
+    final autoCut = prefs.getBool('printer_auto_cut') ?? true;
 
     if (connectionType == 'usb') {
       try {
         final targetPrinterName = prefs.getString('printer_usb_name') ?? '';
-        final printers = await Printing.listPrinters();
-        if (printers.isEmpty) return false;
+        final selectedPrinter = await _resolveUsbPrinter(targetPrinterName);
+        if (selectedPrinter == null) return false;
 
-        Printer? selectedPrinter;
-        if (targetPrinterName.isNotEmpty) {
-          try {
-            selectedPrinter = printers.firstWhere((p) => p.name == targetPrinterName);
-          } catch (_) {}
+        if (shouldUseRawEscPosUsb(
+          printMode: printMode,
+          printerName: selectedPrinter.name,
+        )) {
+          final rawBytes = EscPosReceiptBuilder.buildTestPageBytes(
+            businessName: businessName,
+            businessAddress: businessAddress,
+            businessPhone: businessPhone,
+            printerName: selectedPrinter.name,
+            receiptWidth: receiptWidth,
+            speedPreset: speedPreset,
+            connectionLabel: 'USB RAW ESC/POS',
+            autoCut: autoCut,
+          );
+          final sent = await sendRawEscPosUsb(
+            printerName: selectedPrinter.name,
+            bytes: rawBytes,
+            docName: 'Test_Print_POS',
+          );
+          if (sent) return true;
         }
-        selectedPrinter ??= printers.firstWhere((p) => p.isDefault, orElse: () => printers.first);
 
         final config = ReceiptLayoutConfig.forWidth(receiptWidth);
         final pageFormat = PdfPageFormat(
@@ -1007,8 +1114,8 @@ class PrinterService {
                   ),
                 ),
                 pw.Divider(thickness: config.dividerThickness, height: 6),
-                pw.Text('Koneksi: KABEL USB / DRIVER WINDOWS', style: pw.TextStyle(fontSize: config.smallTextSize)),
-                pw.Text('Printer: ${selectedPrinter?.name}', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: config.bodyTextSize)),
+                pw.Text('Koneksi: KABEL USB / PDF GRAFIS', style: pw.TextStyle(fontSize: config.smallTextSize)),
+                pw.Text('Printer: ${selectedPrinter.name}', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: config.bodyTextSize)),
                 pw.Text('Format Kertas: $receiptWidth mm ${receiptWidth == 76 ? "(Epson TM-U220D Dot Matrix)" : ""}', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: config.smallTextSize)),
                 pw.Text('Waktu: ${DateFormat("dd/MM/yyyy HH:mm:ss").format(DateTime.now())}', style: pw.TextStyle(fontSize: config.smallTextSize)),
                 pw.SizedBox(height: config.spacing),
@@ -1037,6 +1144,7 @@ class PrinterService {
       }
     } else {
       final address = prefs.getString('printer_mac') ?? '';
+      final btName = prefs.getString('printer_name') ?? address;
       if (address.isEmpty) return false;
 
       bool connected = await PrintBluetoothThermal.connectionStatus;
@@ -1046,23 +1154,16 @@ class PrinterService {
       }
 
       try {
-        List<int> bytes = [];
-        bytes += [0x1B, 0x40]; // Init
-        bytes += [0x1B, 0x61, 0x01]; // Center
-        bytes += '$businessName\n'.codeUnits;
-        if (businessAddress.isNotEmpty) bytes += '$businessAddress\n'.codeUnits;
-        bytes += '--------------------------------\n'.codeUnits;
-        bytes += 'HALAMAN PENGUJIAN BLUETOOTH\n'.codeUnits;
-        bytes += '--------------------------------\n'.codeUnits;
-        bytes += [0x1B, 0x61, 0x00];
-        bytes += 'Status: PRINTER AKTIF & OK\n'.codeUnits;
-        bytes += 'Waktu: ${DateTime.now().toLocal()}\n'.codeUnits;
-        bytes += '--------------------------------\n'.codeUnits;
-        bytes += [0x1B, 0x61, 0x01];
-        bytes += 'Terima kasih!\n'.codeUnits;
-        bytes += '\n\n\n'.codeUnits;
-        bytes += [0x1D, 0x56, 0x00]; // Cut
-
+        final bytes = EscPosReceiptBuilder.buildTestPageBytes(
+          businessName: businessName,
+          businessAddress: businessAddress,
+          businessPhone: businessPhone,
+          printerName: btName,
+          receiptWidth: receiptWidth,
+          speedPreset: speedPreset,
+          connectionLabel: 'BLUETOOTH ESC/POS',
+          autoCut: autoCut,
+        );
         return await PrintBluetoothThermal.writeBytes(bytes);
       } catch (e) {
         debugPrint('[PrinterService] Bluetooth Test Page Exception: $e');

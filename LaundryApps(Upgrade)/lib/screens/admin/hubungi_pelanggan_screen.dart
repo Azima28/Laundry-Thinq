@@ -86,12 +86,18 @@ class _HubungiPelangganScreenState extends State<HubungiPelangganScreen> {
 
         // Gosok-only order
         if (totalWashingDryingQty == 0 && hasGosok) {
-          if (order.customerPhone == null || order.customerPhone!.isEmpty) {
-            final customerRes = await db.query('customers', where: 'name = ?', whereArgs: [order.customerName], orderBy: 'id DESC', limit: 1);
-            if (customerRes.isNotEmpty) {
-              final phone = customerRes.first['phone'] as String?;
-              if (phone != null && phone.isNotEmpty) {
-                order = order.copyWith(customerPhone: phone);
+          if ((order.customerPhone == null || order.customerPhone!.isEmpty) && order.customerId != -1) {
+            Map<String, dynamic>? custRow;
+            if (order.customerId != null && order.customerId! > 0) {
+              custRow = await _db.getCustomer(order.customerId!);
+            } else {
+              final allCust = await _db.getAllCustomers();
+              custRow = DatabaseHelper.findCustomerInList(allCust, name: order.customerName);
+            }
+            if (custRow != null && custRow['phone'] != null) {
+              final decryptedPhone = DbEncryptionHelper.decrypt(custRow['phone'].toString());
+              if (decryptedPhone.isNotEmpty) {
+                order = order.copyWith(customerPhone: decryptedPhone);
               }
             }
           }
@@ -107,12 +113,18 @@ class _HubungiPelangganScreenState extends State<HubungiPelangganScreen> {
         int usedQty = usageResult.isNotEmpty ? (usageResult[0]['cnt'] as int) : 0;
 
         if (usedQty >= totalWashingDryingQty) {
-          if (order.customerPhone == null || order.customerPhone!.isEmpty) {
-            final customerRes = await db.query('customers', where: 'name = ?', whereArgs: [order.customerName], orderBy: 'id DESC', limit: 1);
-            if (customerRes.isNotEmpty) {
-              final phone = customerRes.first['phone'] as String?;
-              if (phone != null && phone.isNotEmpty) {
-                order = order.copyWith(customerPhone: phone);
+          if ((order.customerPhone == null || order.customerPhone!.isEmpty) && order.customerId != -1) {
+            Map<String, dynamic>? custRow;
+            if (order.customerId != null && order.customerId! > 0) {
+              custRow = await _db.getCustomer(order.customerId!);
+            } else {
+              final allCust = await _db.getAllCustomers();
+              custRow = DatabaseHelper.findCustomerInList(allCust, name: order.customerName);
+            }
+            if (custRow != null && custRow['phone'] != null) {
+              final decryptedPhone = DbEncryptionHelper.decrypt(custRow['phone'].toString());
+              if (decryptedPhone.isNotEmpty) {
+                order = order.copyWith(customerPhone: decryptedPhone);
               }
             }
           }
@@ -179,22 +191,29 @@ class _HubungiPelangganScreenState extends State<HubungiPelangganScreen> {
             style: ElevatedButton.styleFrom(backgroundColor: primaryColor),
             onPressed: () async {
               if (formKey.currentState!.validate()) {
-                final phone = controller.text.trim();
+                final rawPhone = controller.text.trim();
+                final formattedPhone = DatabaseHelper.formatPhoneForStorage(rawPhone);
+                final phone = formattedPhone.isNotEmpty ? formattedPhone : rawPhone;
                 final db = await _db.database;
 
                 await db.update(
                   'orders',
-                  {'customer_phone': phone},
+                  {'customer_phone': DbEncryptionHelper.encrypt(phone)},
                   where: 'id = ?',
                   whereArgs: [order.id],
                 );
 
-                await db.update(
-                  'customers',
-                  {'phone': phone},
-                  where: 'name = ?',
-                  whereArgs: [order.customerName],
-                );
+                if (order.customerId != null && order.customerId! > 0) {
+                  final conflict = await _db.checkIfCustomerPhoneExists(phone, excludeId: order.customerId);
+                  if (!conflict) {
+                    await db.update(
+                      'customers',
+                      {'phone': DbEncryptionHelper.encrypt(phone)},
+                      where: 'id = ?',
+                      whereArgs: [order.customerId],
+                    );
+                  }
+                }
 
                 if (dialogCtx.mounted) Navigator.pop(dialogCtx);
                 _loadReadyOrders();
@@ -224,6 +243,7 @@ class _HubungiPelangganScreenState extends State<HubungiPelangganScreen> {
     }
 
     bool sentOnline = false;
+    bool alreadyHandledByBackend = false;
 
     try {
       final base = MachineStatusService.instance.dashboardUrl;
@@ -239,15 +259,19 @@ class _HubungiPelangganScreenState extends State<HubungiPelangganScreen> {
         }),
       ).timeout(const Duration(seconds: 8));
 
-      if (resp.statusCode == 200) {
-        final data = json.decode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
-        if (data['success'] == true) {
-          sentOnline = true;
-        }
+      Map<String, dynamic> data = {};
+      try {
+        data = json.decode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+      } catch (_) {}
+
+      if (resp.statusCode == 200 && data['success'] == true) {
+        sentOnline = true;
+      } else if (data['queued'] == true || data['skipped'] == true || resp.statusCode == 500 || resp.statusCode == 400) {
+        alreadyHandledByBackend = true;
       }
     } catch (_) {}
 
-    if (!sentOnline) {
+    if (!sentOnline && !alreadyHandledByBackend) {
       try {
         final db = await _db.database;
         await db.insert('wa_outbox', {

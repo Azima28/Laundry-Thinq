@@ -18,6 +18,7 @@ class _PengeluaranScreenState extends State<PengeluaranScreen> {
   final MachineStatusService _statusService = MachineStatusService.instance;
   List<Map<String, dynamic>> _expenses = [];
   bool _isLoading = true;
+  bool _isSaving = false;
   DateTime _selectedDate = DateTime.now();
   int _totalExpense = 0;
 
@@ -83,6 +84,7 @@ class _PengeluaranScreenState extends State<PengeluaranScreen> {
   }
 
   Future<void> _saveExpense() async {
+    if (_isSaving) return;
     final name = _nameController.text.trim();
     final rawAmountStr = _amountController.text.replaceAll('.', '').replaceAll(',', '').trim();
     if (name.isEmpty || rawAmountStr.isEmpty) {
@@ -99,38 +101,50 @@ class _PengeluaranScreenState extends State<PengeluaranScreen> {
       return;
     }
 
-    final dateStr = DateFormat('yyyy-MM-dd').format(_selectedDate);
-
-    // Try backend creation first
-    bool savedViaBackend = false;
+    setState(() => _isSaving = true);
     try {
-      final res = await _statusService.createExpenseBackend(
-        name: name,
-        amount: amount,
-        date: dateStr,
-      );
-      if (res['success'] == true) {
-        savedViaBackend = true;
+      final dateStr = DateFormat('yyyy-MM-dd').format(_selectedDate);
+      final clientExpenseId = 'exp-${DateTime.now().microsecondsSinceEpoch}-${amount}-${name.hashCode}';
+
+      // Try backend creation first (deduplicated via clientExpenseId on timeout/fallback!)
+      bool savedViaBackend = false;
+      try {
+        final res = await _statusService.createExpenseBackend(
+          name: name,
+          amount: amount,
+          date: dateStr,
+          clientExpenseId: clientExpenseId,
+        );
+        if (res['success'] == true) {
+          savedViaBackend = true;
+        }
+      } catch (_) {}
+
+      if (!savedViaBackend) {
+        await _db.insertExpense({
+          'name': name,
+          'amount': amount,
+          'date': dateStr,
+          'created_at': DateTime.now().toIso8601String(),
+          'client_expense_id': clientExpenseId,
+        });
       }
-    } catch (_) {}
 
-    if (!savedViaBackend) {
-      await _db.insertExpense({
-        'name': name,
-        'amount': amount,
-        'date': dateStr,
-        'created_at': DateTime.now().toIso8601String(),
-      });
+      _nameController.clear();
+      _amountController.clear();
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Pengeluaran berhasil disimpan.'), backgroundColor: Colors.green),
+        );
+      }
+
+      await _loadExpenses();
+    } finally {
+      if (mounted) {
+        setState(() => _isSaving = false);
+      }
     }
-
-    _nameController.clear();
-    _amountController.clear();
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Pengeluaran berhasil disimpan.'), backgroundColor: Colors.green),
-    );
-
-    _loadExpenses();
   }
 
   Future<void> _deleteExpense(int id) async {
@@ -366,7 +380,7 @@ class _PengeluaranScreenState extends State<PengeluaranScreen> {
 
                 // Save button
                 ElevatedButton(
-                  onPressed: _saveExpense,
+                  onPressed: _isSaving ? null : _saveExpense,
                   style: ElevatedButton.styleFrom(
                     backgroundColor: primaryColor,
                     foregroundColor: Colors.white,

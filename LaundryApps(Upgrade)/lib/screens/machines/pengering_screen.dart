@@ -7,6 +7,7 @@ import '../../transactions/user_repository.dart';
 import '../../utils/globals.dart';
 import '../../database/models/order_model.dart';
 import '../../database/models/database_helper.dart';
+import '../../database/models/db_encryption_helper.dart';
 import '../../database/models/machine_model.dart';
 import '../../services/notification_service.dart';
 import '../../utils/style_constants.dart';
@@ -72,12 +73,77 @@ class _PengeringContentState extends State<PengeringContent> {
   List<Map<String, dynamic>> _activeOrders = [];
   List<MachineModel> _machines = [];
   bool _isLoading = true;
+  bool _isOpeningDialog = false;
+  int _loadOrdersGeneration = 0;
 
   // Selected order for assignment
   Map<String, dynamic>? _selectedOrderItem;
 
-  // Active bookings tracking (machineName -> customerName) for automatic rollback on expiration
-  final Map<String, String> _activeBookings = {};
+  // Guard against overlapping async checks for expired bookings
+  bool _isCheckingExpiredBookings = false;
+
+  static const Set<String> _nonRunningRunStates = {
+    '',
+    '-',
+    'idle',
+    'completed',
+    'end',
+    'finish',
+    'finished',
+    'ready',
+    'standby',
+    'initial',
+    'unknown',
+    'error',
+    'offline',
+    'offline (terputus)',
+    'relay on',
+    'power off',
+    'power_off',
+    'stop',
+    'diagnosis',
+    'fault',
+  };
+
+  bool _isRunStateActive(
+    String stateUpper,
+    String runState, {
+    bool isPause = false,
+    bool isCompleted = false,
+  }) {
+    if (isPause || isCompleted) return false;
+    final st = stateUpper.trim().toUpperCase();
+    final rs = runState.trim().toLowerCase();
+    if (rs.contains('booking') || st.contains('BOOKING')) return false;
+    if (rs.contains('error') || rs.contains('fault') || st == 'ERROR' || st == 'OFFLINE') return false;
+    if (_nonRunningRunStates.contains(rs)) {
+      return st == 'RUNNING' || st == 'RUN';
+    }
+    return st == 'RUNNING' || st == 'RUN' || rs.isNotEmpty;
+  }
+
+  String _cleanCustomerName(dynamic raw) {
+    final s = (raw ?? '').toString().trim();
+    if (s.isEmpty || s == '-' || s.toLowerCase() == 'null') return '';
+    return s;
+  }
+
+  dynamic _findMachineStateEntry(MachineStatusService service, String machineName) {
+    final states = service.states;
+    final underscore = machineName.replaceAll(' ', '_');
+    dynamic entry = states[machineName] ??
+        states[underscore] ??
+        states['sensor.$machineName'] ??
+        states['sensor.$underscore'];
+    if (entry != null) return entry;
+    final targetCanon = MachineStatusService.canonicalKey(machineName);
+    for (final k in states.keys) {
+      if (MachineStatusService.canonicalKey(k) == targetCanon) {
+        return states[k];
+      }
+    }
+    return null;
+  }
 
   final Color primaryColor = const Color(0xFF4E80EE);
   final Color secondaryColor = const Color(0xFF7CA0F3);
@@ -104,74 +170,157 @@ class _PengeringContentState extends State<PengeringContent> {
   }
 
   Future<void> _checkExpiredBookings() async {
-    if (_activeBookings.isEmpty) return;
+    if (_isCheckingExpiredBookings) return;
     final service = MachineStatusService.instance;
-    final entries = Map<String, String>.from(_activeBookings);
+    final activeBookings = service.activeBookings;
+    if (activeBookings.isEmpty) return;
 
-    for (final e in entries.entries) {
-      final machineName = e.key;
-      final custName = e.value;
-      final underscoreName = machineName.replaceAll(' ', '_');
-      final mEntry = service.states[underscoreName] ?? service.states[machineName];
-      if (mEntry is Map) {
-        final currentCust = (mEntry['customer_name'] ?? '').toString();
-        final runState = (mEntry['run_state'] ?? 'Idle').toString().toLowerCase();
-        final state = (mEntry['state'] ?? 'Ready').toString().toLowerCase();
-        final isPriority = service.isBookingPriorityActive(machineName) || service.isBookingPriorityActive(underscoreName);
+    _isCheckingExpiredBookings = true;
+    try {
+      final entries = Map<String, Map<String, dynamic>>.from(activeBookings);
+      final Set<String> myMachineCanons = _machines
+          .map((m) => MachineStatusService.canonicalKey(m.name))
+          .where((k) => k.isNotEmpty)
+          .toSet();
 
-        final bool isRunning = state.contains('running') ||
-            (runState.isNotEmpty &&
-                runState != 'idle' &&
-                runState != 'ready' &&
-                runState != 'standby' &&
-                runState != '-' &&
-                !runState.contains('booking'));
+      for (final e in entries.entries) {
+        final canonKey = e.key;
+        if (myMachineCanons.isNotEmpty && !myMachineCanons.contains(canonKey)) {
+          continue;
+        }
+        final booking = e.value;
+        final machineName = (booking['machineName'] ?? canonKey).toString();
+        final custName = (booking['customerName'] ?? '').toString();
+        final int? bookingOrderId = (booking['orderId'] as num?)?.toInt();
+        final int bookingMachineId = (booking['machineId'] as num?)?.toInt() ?? 0;
 
-        if (isRunning) {
-          // Machine started running! Safe to clear from tracking.
-          _activeBookings.remove(machineName);
-        } else if (!isPriority && (currentCust.isEmpty || currentCust == '-' || currentCust == 'null')) {
-          // Booking priority expired and backend has cleared customer name!
-          _activeBookings.remove(machineName);
-          final machine = _machines.firstWhere(
-            (m) => m.name.toLowerCase() == machineName.toLowerCase() || m.name.toLowerCase() == underscoreName.toLowerCase(),
-            orElse: () => MachineModel(name: machineName, url: '', key: '', createdAt: DateTime.now()),
+        final mEntry = _findMachineStateEntry(service, machineName);
+        if (mEntry is Map) {
+          final currentCust = (mEntry['customer_name'] ?? '').toString().trim();
+          final runState = (mEntry['run_state'] ?? 'Idle').toString();
+          final runLower = runState.trim().toLowerCase();
+          final stateUpper = (mEntry['state'] ?? 'Ready').toString().toUpperCase();
+          final isCompleted = mEntry['is_completed'] == true ||
+              runLower == 'completed' ||
+              runLower == 'end' ||
+              runLower == 'finish' ||
+              runLower == 'finished';
+          final releaseReason = (mEntry['last_release_reason'] ?? '').toString().toLowerCase();
+          final isPriority = service.isBookingPriorityActive(machineName);
+
+          final bool isRunning = _isRunStateActive(
+            stateUpper,
+            runState,
+            isCompleted: isCompleted,
           );
-          await _db.cancelLatestUsageForMachine(machineId: machine.id ?? 0, customerName: custName);
-          await _loadActiveOrders();
-          Globals.showWarningSnackBar('Booking pengering $machineName untuk $custName telah kedaluwarsa. Pesanan dikembalikan ke antrean.');
+
+          if (isRunning) {
+            service.clearActiveBooking(machineName);
+            service.clearBookingPriority(machineName);
+          } else if (isCompleted ||
+              releaseReason == 'completed' ||
+              releaseReason == 'stopped' ||
+              releaseReason == 'replaced' ||
+              (bookingOrderId != null &&
+                  bookingOrderId > 0 &&
+                  await _db.isOrderWaCompletionSent(bookingOrderId))) {
+            service.clearActiveBooking(machineName);
+            service.clearBookingPriority(machineName);
+          } else if (releaseReason == 'booking_expired') {
+            service.clearActiveBooking(machineName);
+            service.clearBookingPriority(machineName);
+            await _loadActiveOrders();
+            Globals.showWarningSnackBar(
+              'Booking pengering $machineName untuk $custName telah kedaluwarsa. Pesanan dikembalikan ke antrean.',
+            );
+          } else if (releaseReason.isEmpty &&
+              !isPriority &&
+              mEntry['is_starting'] != true &&
+              (currentCust.isEmpty || currentCust == '-' || currentCust == 'null')) {
+            final bool isOfflineOrError = stateUpper == 'OFFLINE' ||
+                stateUpper == 'ERROR' ||
+                mEntry['is_offline'] == true;
+            final int createdAtMs = (booking['createdAt'] as num?)?.toInt() ?? 0;
+            final int bookingAgeMs = createdAtMs > 0
+                ? (DateTime.now().millisecondsSinceEpoch - createdAtMs)
+                : 0;
+            if (!isOfflineOrError && bookingAgeMs >= 60 * 1000) {
+              service.clearActiveBooking(machineName);
+              if (bookingAgeMs < 12 * 60 * 1000) {
+                final machine = _machines.firstWhere(
+                  (m) => MachineStatusService.canonicalKey(m.name) == canonKey,
+                  orElse: () => MachineModel(
+                    id: bookingMachineId > 0 ? bookingMachineId : null,
+                    name: machineName,
+                    url: '',
+                    key: '',
+                    createdAt: DateTime.now(),
+                  ),
+                );
+                await _db.cancelLatestUsageForMachine(
+                  machineId: machine.id ?? bookingMachineId,
+                  customerName: custName,
+                  orderId: bookingOrderId,
+                );
+                await _loadActiveOrders();
+                Globals.showWarningSnackBar(
+                  'Booking pengering $machineName untuk $custName telah kedaluwarsa. Pesanan dikembalikan ke antrean.',
+                );
+              }
+            }
+          }
         }
       }
+    } finally {
+      _isCheckingExpiredBookings = false;
     }
   }
 
   Future<void> _loadMachines() async {
     try {
       final items = await _db.getAllMachines(type: 'pengering');
-      setState(() => _machines = items);
+      final ordered = await _applySavedOrder(items);
+      if (mounted) {
+        setState(() => _machines = ordered);
+        _checkExpiredBookings();
+      }
     } catch (e) {
-      setState(() => _machines = []);
+      if (mounted) setState(() => _machines = []);
     }
   }
 
-  Future<void> _loadActiveOrders() async {
+  Future<List<MachineModel>> _applySavedOrder(List<MachineModel> items) async {
+    try {
+      // Single source of truth: if SQLite sort_order is explicitly configured, always use it.
+      if (items.any((m) => m.sortOrder > 0)) return items;
+      final prefs = await SharedPreferences.getInstance();
+      final order = prefs.getStringList('machines_order_pengering') ?? [];
+      if (order.isEmpty) return items;
+      final Map<String, MachineModel> map = {for (var m in items) m.name: m};
+      final List<MachineModel> ordered = [];
+      for (var name in order) {
+        if (map.containsKey(name)) ordered.add(map[name]!);
+      }
+      for (var m in items) {
+        if (!ordered.any((om) => om.name == m.name)) ordered.add(m);
+      }
+      return ordered;
+    } catch (_) {
+      return items;
+    }
+  }
+
+  Future<void> _loadActiveOrders({bool showLoading = true}) async {
     if (!mounted) return;
-    setState(() => _isLoading = true);
+    final int gen = ++_loadOrdersGeneration;
+    if (showLoading) setState(() => _isLoading = true);
     try {
       // Machine queue is physical and shop-wide (global) across all cashiers
       final orders = await _orderRepo.getAllOrders();
 
       final List<Order> dryingOrders = orders.where((order) {
-        final items = order.items;
         final st = order.status.toLowerCase();
-        return items.any((item) {
-              final name = item.itemName.toLowerCase();
-              return item.machineType == 'pengering' ||
-                  item.machineType == 'paket_cuci_kering' ||
-                  name.contains('kering') ||
-                  name.contains('pengering') ||
-                  name.contains('dry');
-            }) &&
+        return order.items.any((item) => DatabaseHelper.isDryOrderItem(item)) &&
             st != 'completed' &&
             st != 'bypass clear' &&
             st != 'cancelled';
@@ -187,14 +336,7 @@ class _PengeringContentState extends State<PengeringContent> {
       final db = await _db.database;
 
       for (final order in dryingOrders) {
-        final dryItems = order.items.where((it) {
-          final name = it.itemName.toLowerCase();
-          return it.machineType == 'pengering' ||
-              it.machineType == 'paket_cuci_kering' ||
-              name.contains('kering') ||
-              name.contains('pengering') ||
-              name.contains('dry');
-        }).toList();
+        final dryItems = order.items.where((it) => DatabaseHelper.isDryOrderItem(it)).toList();
 
         if (dryItems.isEmpty) {
           expanded.add({
@@ -206,22 +348,33 @@ class _PengeringContentState extends State<PengeringContent> {
           });
         } else {
           final totalQty = dryItems.fold<int>(0, (s, it) => s + it.quantity);
+          final freshSendedCutoff = DateTime.now()
+              .subtract(const Duration(minutes: 3))
+              .toIso8601String();
           final usageResult = await db.rawQuery(
             '''
             SELECT COUNT(*) as cnt
             FROM machine_usage_history muh
             LEFT JOIN machines m ON muh.machine_id = m.id
             WHERE muh.order_id = ?
-              AND (muh.status = 'Success' OR muh.status = 'Bypass Clear')
               AND (
-                (m.id IS NOT NULL AND (m.machine_type = 'pengering' OR m.machine_type = 'kering'))
-                OR muh.machine_name LIKE '%kering%'
-                OR muh.machine_name LIKE '%pengering%'
-                OR muh.machine_name LIKE '%dry%'
-                OR muh.machine_name LIKE '%Bypass Clear (Pengering)%'
+                muh.status IN ('Success', 'Bypass Clear')
+                OR (muh.status = 'Sended' AND muh.started_at >= ?)
+              )
+              AND (
+                LOWER(COALESCE(m.machine_type, '')) IN ('pengering', 'kering')
+                OR (
+                  (m.id IS NULL OR COALESCE(m.machine_type, '') = '')
+                  AND (
+                    LOWER(muh.machine_name) LIKE '%kering%'
+                    OR LOWER(muh.machine_name) LIKE '%pengering%'
+                    OR LOWER(muh.machine_name) LIKE '%dry%'
+                    OR LOWER(muh.machine_name) LIKE '%bypass clear (pengering)%'
+                  )
+                )
               )
             ''',
-            [order.id],
+            [order.id, freshSendedCutoff],
           );
           final usedQty = usageResult.isNotEmpty
               ? (usageResult[0]['cnt'] as int)
@@ -236,7 +389,7 @@ class _PengeringContentState extends State<PengeringContent> {
             final tubNote = currentCycleIdx < allDryNotes.length ? allDryNotes[currentCycleIdx] : '';
             expanded.add({
               'order': order,
-              'key': 'dry_order_${order.id}_$i',
+              'key': 'dry_order_${order.id}_$currentCycleIdx',
               'cycle_index': currentCycleIdx,
               'total_cycles': totalQty,
               'tub_note': tubNote,
@@ -245,14 +398,13 @@ class _PengeringContentState extends State<PengeringContent> {
         }
       }
 
-      if (mounted) {
+      if (mounted && gen == _loadOrdersGeneration) {
         setState(() {
           _activeOrders = expanded;
-          if (_selectedOrderItem != null &&
-              !expanded.any(
-                (item) => item['key'] == _selectedOrderItem!['key'],
-              )) {
-            _selectedOrderItem = null;
+          if (_selectedOrderItem != null) {
+            final selKey = _selectedOrderItem!['key'];
+            final matchIdx = expanded.indexWhere((item) => item['key'] == selKey);
+            _selectedOrderItem = matchIdx >= 0 ? expanded[matchIdx] : null;
           }
         });
       }
@@ -591,69 +743,56 @@ class _PengeringContentState extends State<PengeringContent> {
                             final selectedItems = _activeOrders.where((it) => selectedKeys.contains(it['key'])).toList();
                             final Set<int> affectedOrderIds = {};
 
-                            for (final item in selectedItems) {
-                              final order = item['order'] as Order;
-                              if (order.id != null) {
-                                affectedOrderIds.add(order.id!);
+                            await db.transaction((txn) async {
+                              for (final item in selectedItems) {
+                                final order = item['order'] as Order;
+                                if (order.id != null) {
+                                  affectedOrderIds.add(order.id!);
+                                }
+
+                                await txn.insert('machine_usage_history', {
+                                  'order_id': order.id ?? 0,
+                                  'machine_id': 0,
+                                  'machine_name': 'Bypass Clear (Pengering)',
+                                  'customer_name': order.customerName,
+                                  'status': 'Bypass Clear',
+                                  'error_message': 'Antrean dibersihkan secara manual oleh Admin (Bypass Clear)',
+                                  'started_at': now,
+                                  'created_at': now,
+                                });
                               }
 
-                              await db.insert('machine_usage_history', {
-                                'order_id': order.id ?? 0,
-                                'machine_id': 0,
-                                'machine_name': 'Bypass Clear (Pengering)',
-                                'customer_name': order.customerName,
-                                'status': 'Bypass Clear',
-                                'error_message': 'Antrean dibersihkan secara manual oleh Admin (Bypass Clear)',
-                                'started_at': now,
-                                'created_at': now,
-                              });
-                            }
+                              // Check all affected orders if all cycles are completed/bypassed
+                              for (final orderId in affectedOrderIds) {
+                                final orderRes = await txn.query('orders', where: 'id = ?', whereArgs: [orderId]);
+                                if (orderRes.isNotEmpty) {
+                                  final currentStatus = (orderRes.first['status'] as String? ?? '').toLowerCase();
+                                  if (currentStatus != 'completed') {
+                                    final q = await _db.computeOrderQuotaInTxn(txn, orderId);
+                                    final totalCycles = q['washTotal']! + q['dryTotal']!;
+                                    final totalResolved = q['washUsed']! + q['dryUsed']!;
 
-                            // Check all affected orders if all cycles are completed/bypassed
-                            for (final orderId in affectedOrderIds) {
-                              final orderRes = await db.query('orders', where: 'id = ?', whereArgs: [orderId]);
-                              if (orderRes.isNotEmpty) {
-                                final currentStatus = (orderRes.first['status'] as String? ?? '').toLowerCase();
-                                if (currentStatus != 'completed') {
-                                  // Check total items vs total history
-                                  final orderItems = await db.query('order_items', where: 'order_id = ?', whereArgs: [orderId]);
-                                  int totalCycles = 0;
-                                  for (var oi in orderItems) {
-                                    final name = (oi['item_name'] as String? ?? '').toLowerCase();
-                                    final bool isWash = name.contains('cuci') || name.contains('wash');
-                                    final bool isDry = name.contains('kering') || name.contains('pengering') || name.contains('dry');
-                                    if (isWash && isDry) {
-                                      totalCycles += ((oi['quantity'] as int? ?? 1) * 2);
-                                    } else if (isWash || isDry) {
-                                      totalCycles += (oi['quantity'] as int? ?? 1);
+                                    if (totalCycles > 0 && totalResolved >= totalCycles) {
+                                      final successRes = await txn.rawQuery(
+                                        "SELECT COUNT(*) as cnt FROM machine_usage_history WHERE order_id = ? AND status = 'Success'",
+                                        [orderId],
+                                      );
+                                      final successCount = successRes.isNotEmpty
+                                          ? ((successRes[0]['cnt'] as num?)?.toInt() ?? 0)
+                                          : 0;
+                                      final newStatus = successCount == 0 ? 'Bypass Clear' : 'Completed';
+
+                                      await txn.update(
+                                        'orders',
+                                        {'status': newStatus},
+                                        where: 'id = ?',
+                                        whereArgs: [orderId],
+                                      );
                                     }
-                                  }
-
-                                  final histRes = await db.rawQuery(
-                                    "SELECT COUNT(*) as cnt FROM machine_usage_history WHERE order_id = ? AND (status = 'Success' OR status = 'Bypass Clear')",
-                                    [orderId],
-                                  );
-                                  final totalResolved = histRes.isNotEmpty ? (histRes[0]['cnt'] as int) : 0;
-
-                                  if (totalResolved >= totalCycles) {
-                                    // Check if all were Bypass Clear
-                                    final successRes = await db.rawQuery(
-                                      "SELECT COUNT(*) as cnt FROM machine_usage_history WHERE order_id = ? AND status = 'Success'",
-                                      [orderId],
-                                    );
-                                    final successCount = successRes.isNotEmpty ? (successRes[0]['cnt'] as int) : 0;
-                                    final newStatus = successCount == 0 ? 'Bypass Clear' : 'Completed';
-
-                                    await db.update(
-                                      'orders',
-                                      {'status': newStatus},
-                                      where: 'id = ?',
-                                      whereArgs: [orderId],
-                                    );
                                   }
                                 }
                               }
-                            }
+                            });
 
                             if (dialogCtx.mounted) {
                               Navigator.pop(dialogCtx);
@@ -713,12 +852,15 @@ class _PengeringContentState extends State<PengeringContent> {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      'Antrian Pengering (${_activeOrders.length})',
-                      style: const TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 16,
-                        color: Color(0xFF0F172A),
+                    Expanded(
+                      child: Text(
+                        'Antrian Pengering (${_activeOrders.length})',
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 16,
+                          color: Color(0xFF0F172A),
+                        ),
                       ),
                     ),
                     Row(
@@ -758,8 +900,11 @@ class _PengeringContentState extends State<PengeringContent> {
                         const SizedBox(width: 4),
                         IconButton(
                           icon: const Icon(Icons.refresh_rounded, size: 20),
-                          tooltip: 'Muat Ulang Antrean',
-                          onPressed: _loadActiveOrders,
+                          tooltip: 'Muat Ulang Antrean & Mesin',
+                          onPressed: () {
+                            _loadActiveOrders();
+                            _loadMachines();
+                          },
                         ),
                       ],
                     ),
@@ -1159,18 +1304,15 @@ class _PengeringContentState extends State<PengeringContent> {
     final states = service.states;
 
     String normalize(String s) {
-      String result = s.toLowerCase().replaceAll(' ', '_');
+      String result = s.trim().toLowerCase().replaceAll(' ', '_');
       if (result.startsWith('sensor.')) {
         result = result.substring(7);
       }
       return result;
     }
 
-    dynamic entry = states[machine.name] ?? states[displayName];
-    if (entry == null) {
-      entry =
-          states['sensor.' + machine.name] ?? states['sensor.' + displayName];
-    }
+    dynamic entry = service.getMachineStateEntry(machine.name) ??
+        service.getMachineStateEntry(displayName);
     if (entry == null) {
       final normalizedName = normalize(machine.name);
       final normalizedDisplay = normalize(displayName);
@@ -1190,12 +1332,31 @@ class _PengeringContentState extends State<PengeringContent> {
     String remain = '';
     String customerName = '';
 
+    final bool isExplicitManualDryer =
+        (machine.provider.toLowerCase() != 'tuya' &&
+            machine.provider.toLowerCase() != 'lg_thinq') &&
+        (machine.externalId == null || machine.externalId!.trim().isEmpty) &&
+        (machine.url.trim().isEmpty || machine.url.trim() == '-');
+
     if (entry != null) {
       state = (entry['state'] ?? 'Ready').toString().toUpperCase();
       runState = (entry['run_state'] ?? 'Idle').toString();
       machineStatus = (entry['status'] ?? 'ready').toString().toLowerCase();
       remain = (entry['remain_time'] ?? '').toString();
-      customerName = (entry['customer_name'] ?? '').toString();
+      customerName = _cleanCustomerName(entry['customer_name']);
+      // If backend crashed/became unreachable mid-session (>=2 consecutive failed polls),
+      // override stale cached idle READY -> OFFLINE so smart dryers never freeze green!
+      if (!isExplicitManualDryer &&
+          service.consecutiveFetchFailures >= 2 &&
+          customerName.isEmpty &&
+          !(entry is Map && MachineStatusService.isEntryRunning(entry))) {
+        state = 'OFFLINE';
+        runState = 'Offline (Terputus)';
+      }
+    } else if (service.lastFetchFailed && !isExplicitManualDryer) {
+      // Backend HTTP server unreachable: NEVER show false green READY for smart dryers!
+      state = 'OFFLINE';
+      runState = 'Offline (Terputus)';
     }
 
     final bool waSent = entry != null && entry['wa_sent'] == true;
@@ -1203,27 +1364,25 @@ class _PengeringContentState extends State<PengeringContent> {
     final bool isPause = runState.toLowerCase().contains('pause') ||
         state.toLowerCase().contains('pause');
 
-    final bool isRelayOn = runState.toLowerCase().contains('relay on') ||
-        runState.toLowerCase().contains('on') ||
-        runState.toLowerCase().contains('standby') ||
-        state.contains('ON') ||
+    final String runLow = runState.trim().toLowerCase();
+    final String stateUp = state.trim().toUpperCase();
+    final bool isRelayOn = runLow == 'on' ||
+        runLow.contains('relay on') ||
+        stateUp == 'ON' ||
+        stateUp == 'RELAY ON' ||
         (entry != null && entry['is_relay_on'] == true);
 
     final bool isPureOffline = state == 'OFFLINE' ||
         runState.toLowerCase() == 'offline (terputus)' ||
         (runState.toLowerCase() == 'offline' && customerName.isEmpty);
 
-    final bool isRunning = ((state == 'RUNNING' ||
-                            state == 'RUN' ||
-                            (runState.isNotEmpty &&
-                             runState != 'Idle' &&
-                             runState != 'Completed' &&
-                             runState != 'Ready' &&
-                             runState != 'Relay ON' &&
-                             runState != 'Standby' &&
-                             runState != 'Offline (Terputus)' &&
-                             runState != '-' &&
-                             runState != 'unknown')) && !isPause);
+    final bool isCompletedEntry = entry != null && entry['is_completed'] == true;
+    final bool isRunning = _isRunStateActive(
+      state,
+      runState,
+      isPause: isPause,
+      isCompleted: isCompletedEntry,
+    );
 
     final bool isDetecting = runState.toLowerCase() == 'detecting';
 
@@ -1497,94 +1656,108 @@ class _PengeringContentState extends State<PengeringContent> {
                                 size: 22,
                               ),
                       ),
-                      const Spacer(),
-                      // Relay ON/OFF indicator pill
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: isOffline
-                              ? const Color(0xFFF1F5F9)
-                              : (isRelayOn
-                                  ? const Color(0xFFFEF3C7)
-                                  : Colors.white.withValues(alpha: 0.75)),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: isOffline
-                                ? const Color(0xFFCBD5E1)
-                                : (isRelayOn
-                                    ? const Color(0xFFF59E0B)
-                                    : const Color(0xFF94A3B8)),
-                            width: 1,
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Align(
+                          alignment: Alignment.centerRight,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerRight,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                // Relay ON/OFF indicator pill
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 4,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isOffline
+                                        ? const Color(0xFFF1F5F9)
+                                        : (isRelayOn
+                                            ? const Color(0xFFFEF3C7)
+                                            : Colors.white.withValues(alpha: 0.75)),
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                      color: isOffline
+                                          ? const Color(0xFFCBD5E1)
+                                          : (isRelayOn
+                                              ? const Color(0xFFF59E0B)
+                                              : const Color(0xFF94A3B8)),
+                                      width: 1,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        isOffline
+                                            ? Icons.wifi_off_rounded
+                                            : (isRelayOn ? Icons.bolt_rounded : Icons.power_off_rounded),
+                                        size: 12,
+                                        color: isOffline
+                                            ? const Color(0xFF94A3B8)
+                                            : (isRelayOn ? const Color(0xFFD97706) : const Color(0xFF64748B)),
+                                      ),
+                                      const SizedBox(width: 3),
+                                      Text(
+                                        isOffline ? 'TERPUTUS' : (isRelayOn ? 'RELAY ON' : 'RELAY OFF'),
+                                        style: TextStyle(
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.w900,
+                                          color: isOffline
+                                              ? const Color(0xFF64748B)
+                                              : (isRelayOn ? const Color(0xFFB45309) : const Color(0xFF475569)),
+                                          letterSpacing: 0.3,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: badgeBg,
+                                    borderRadius: BorderRadius.circular(20),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: badgeBg.withValues(alpha: 0.25),
+                                        blurRadius: 4,
+                                        offset: const Offset(0, 1),
+                                      ),
+                                    ],
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (isPause) ...[
+                                        const Icon(
+                                          Icons.warning_amber_rounded,
+                                          size: 13,
+                                          color: Colors.white,
+                                        ),
+                                        const SizedBox(width: 4),
+                                      ],
+                                      Text(
+                                        badgeText,
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w900,
+                                          color: badgeTextColor,
+                                          letterSpacing: 0.4,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              isOffline
-                                  ? Icons.wifi_off_rounded
-                                  : (isRelayOn ? Icons.bolt_rounded : Icons.power_off_rounded),
-                              size: 12,
-                              color: isOffline
-                                  ? const Color(0xFF94A3B8)
-                                  : (isRelayOn ? const Color(0xFFD97706) : const Color(0xFF64748B)),
-                            ),
-                            const SizedBox(width: 3),
-                            Text(
-                              isOffline ? 'TERPUTUS' : (isRelayOn ? 'RELAY ON' : 'RELAY OFF'),
-                              style: TextStyle(
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w900,
-                                color: isOffline
-                                    ? const Color(0xFF64748B)
-                                    : (isRelayOn ? const Color(0xFFB45309) : const Color(0xFF475569)),
-                                letterSpacing: 0.3,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: badgeBg,
-                          borderRadius: BorderRadius.circular(20),
-                          boxShadow: [
-                            BoxShadow(
-                              color: badgeBg.withValues(alpha: 0.25),
-                              blurRadius: 4,
-                              offset: const Offset(0, 1),
-                            ),
-                          ],
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (isPause) ...[
-                              const Icon(
-                                Icons.warning_amber_rounded,
-                                size: 13,
-                                color: Colors.white,
-                              ),
-                              const SizedBox(width: 4),
-                            ],
-                            Text(
-                              badgeText,
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w900,
-                                color: badgeTextColor,
-                                letterSpacing: 0.4,
-                              ),
-                            ),
-                          ],
                         ),
                       ),
                     ],
@@ -1679,14 +1852,32 @@ class _PengeringContentState extends State<PengeringContent> {
     String displayName,
     dynamic entry,
   ) async {
-    final String customerName = (entry?['customer_name'] ?? '').toString();
-    final String state = (entry?['state'] ?? 'Ready').toString().toUpperCase();
-    final String runState = (entry?['run_state'] ?? 'Idle').toString();
-    final String remain = (entry?['remain_time'] ?? '').toString();
-    final bool isRelayOn = (entry?['is_relay_on'] == true) || runState.toLowerCase().contains('relay on');
+    if (_isOpeningDialog) return;
+    _isOpeningDialog = true;
+    try {
+      await _confirmForceTurnOffMachineInner(machine, displayName, entry);
+    } finally {
+      _isOpeningDialog = false;
+    }
+  }
+
+  Future<void> _confirmForceTurnOffMachineInner(
+    MachineModel machine,
+    String displayName,
+    dynamic entry,
+  ) async {
+    final service = MachineStatusService.instance;
+    final dynamic liveEntry = service.getMachineStateEntry(machine.name) ??
+        service.getMachineStateEntry(displayName) ??
+        entry;
+    final String customerName = _cleanCustomerName(liveEntry?['customer_name']);
+    final String state = (liveEntry?['state'] ?? 'Ready').toString().toUpperCase();
+    final String runState = (liveEntry?['run_state'] ?? 'Idle').toString();
+    final String remain = (liveEntry?['remain_time'] ?? '').toString();
+    final bool isRelayOn = (liveEntry?['is_relay_on'] == true) || runState.toLowerCase().contains('relay on');
 
     String statusDescription = 'Siap Digunakan (Ready)';
-    if (state == 'RUNNING' || state == 'RUN' || (runState != 'Idle' && runState != 'Ready' && runState != '-')) {
+    if (_isRunStateActive(state, runState, isCompleted: liveEntry?['is_completed'] == true)) {
       statusDescription = 'Sedang Berjalan (${remain.isNotEmpty && remain != "--:--" ? remain : runState})';
     } else if (isRelayOn) {
       statusDescription = 'Stopkontak Menyala / Standby';
@@ -1694,6 +1885,7 @@ class _PengeringContentState extends State<PengeringContent> {
       statusDescription = 'Booking / Terisi ($customerName)';
     }
 
+    bool dialogPopped = false;
     final bool? confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) {
@@ -1809,7 +2001,11 @@ class _PengeringContentState extends State<PengeringContent> {
                   children: [
                     Expanded(
                       child: OutlinedButton(
-                        onPressed: () => Navigator.pop(ctx, false),
+                        onPressed: () {
+                          if (dialogPopped) return;
+                          dialogPopped = true;
+                          Navigator.pop(ctx, false);
+                        },
                         style: OutlinedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(vertical: 14),
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -1828,7 +2024,11 @@ class _PengeringContentState extends State<PengeringContent> {
                     const SizedBox(width: 12),
                     Expanded(
                       child: ElevatedButton.icon(
-                        onPressed: () => Navigator.pop(ctx, true),
+                        onPressed: () {
+                          if (dialogPopped) return;
+                          dialogPopped = true;
+                          Navigator.pop(ctx, true);
+                        },
                         icon: const Icon(Icons.power_settings_new_rounded, size: 18),
                         label: const Text(
                           'Ya, Matikan (OFF)',
@@ -1854,34 +2054,51 @@ class _PengeringContentState extends State<PengeringContent> {
 
     if (confirmed == true) {
       final service = MachineStatusService.instance;
-      service.setActivating(machine.id ?? 0, true);
-
-      // Optimistic status update to OFF / Ready
-      service.updateMachineStatusOptimistic(
-        machine.name,
-        status: 'ready',
-        customerName: '',
-        customerPhone: '',
-        state: 'Ready',
-        runState: 'Idle',
-      );
-
-      final String targetEntity = machine.name.isNotEmpty ? machine.name : displayName;
-      final res = await service.stopMachineMonitoring(entityId: targetEntity);
-
-      service.setActivating(machine.id ?? 0, false);
-
-      if (res['success'] == true) {
-        Globals.showSuccessSnackBar('Mesin $displayName berhasil dimatikan ke status OFF (Ready).');
-      } else {
-        Globals.showWarningSnackBar('Mesin $displayName diubah ke status Ready (${res['error'] ?? 'Lokal'}).');
+      final int machineId = machine.id ?? 0;
+      if (!service.tryAcquireOperationLocks(machineId)) {
+        Globals.showWarningSnackBar(
+          'Mesin $displayName sedang diproses, mohon tunggu sebentar...',
+        );
+        return;
       }
+      try {
+        service.clearActiveBooking(machine.name);
+        service.clearBookingPriority(machine.name);
 
-      await _loadActiveOrders();
+        final String targetEntity = machine.name.isNotEmpty ? machine.name : displayName;
+        final res = await service.stopMachineMonitoring(entityId: targetEntity);
+
+        if (res['success'] == true) {
+          Globals.showSuccessSnackBar('Mesin $displayName berhasil dimatikan ke status OFF (Ready).');
+        } else {
+          Globals.showWarningSnackBar('Gagal mematikan $displayName (${res['error'] ?? 'Lokal'}).');
+        }
+
+        await _loadActiveOrders();
+      } finally {
+        service.releaseOperationLocks(machineId);
+        if (mounted) setState(() {});
+      }
     }
   }
 
   Future<void> _handleMachineTap(
+    MachineModel machine,
+    String displayName,
+    String machineStatus,
+    String state,
+    dynamic entry,
+  ) async {
+    if (_isOpeningDialog) return;
+    _isOpeningDialog = true;
+    try {
+      await _handleMachineTapInner(machine, displayName, machineStatus, state, entry);
+    } finally {
+      _isOpeningDialog = false;
+    }
+  }
+
+  Future<void> _handleMachineTapInner(
     MachineModel machine,
     String displayName,
     String machineStatus,
@@ -1893,35 +2110,58 @@ class _PengeringContentState extends State<PengeringContent> {
       return;
     }
 
-    final String customerName = (entry?['customer_name'] ?? '').toString();
-    final String runState = (entry?['run_state'] ?? 'Idle').toString();
+    final service = MachineStatusService.instance;
+    final int machineId = machine.id ?? 0;
+    final dynamic liveEntry = service.getMachineStateEntry(machine.name) ??
+        service.getMachineStateEntry(displayName) ??
+        entry;
+    final String liveState = liveEntry is Map
+        ? (liveEntry['state'] ?? state).toString().toUpperCase()
+        : state;
+    final String liveMachineStatus = liveEntry is Map
+        ? (liveEntry['status'] ?? machineStatus).toString().toLowerCase()
+        : machineStatus;
+    if (service.isActivating(machineId) || (liveEntry is Map && liveEntry['is_starting'] == true)) {
+      Globals.showWarningSnackBar(
+        'Mesin $displayName sedang dalam proses aktivasi, mohon tunggu sebentar...',
+      );
+      return;
+    }
 
-    final bool isRunning = state == 'RUNNING' ||
-        state == 'RUN' ||
-        (runState.isNotEmpty &&
-            runState != 'Idle' &&
-            runState != 'Completed' &&
-            runState != 'Ready' &&
-            runState != 'Standby' &&
-            runState != 'Initial' &&
-            runState != '-' &&
-            runState != 'unknown');
+    final String customerName = _cleanCustomerName(liveEntry?['customer_name']);
+    final String runState = (liveEntry?['run_state'] ?? 'Idle').toString();
+    final bool isCompletedEntry = liveEntry != null && liveEntry['is_completed'] == true;
+    final bool isPause = runState.toLowerCase().contains('pause') ||
+        liveState.toLowerCase().contains('pause');
+
+    final bool isRunning = _isRunStateActive(
+      liveState,
+      runState,
+      isPause: isPause,
+      isCompleted: isCompletedEntry,
+    );
 
     final bool isDetecting = runState.toLowerCase() == 'detecting';
 
     final bool isBooking = !isRunning &&
         !isDetecting &&
+        !isPause &&
         customerName.isNotEmpty &&
-        (machineStatus == 'unready' ||
-            state.toUpperCase().contains('BOOKING') ||
+        (liveMachineStatus == 'unready' ||
+            liveState.toUpperCase().contains('BOOKING') ||
             runState.toLowerCase().contains('booking'));
-
-    final service = MachineStatusService.instance;
 
     // 1. If machine is empty (no customer assigned)
     if (customerName.isEmpty) {
       if (_selectedOrderItem != null) {
-        _confirmAndAssign(_selectedOrderItem!, machine.id ?? 0, displayName);
+        final String? selKey = _selectedOrderItem?['key']?.toString();
+        if (selKey != null && service.isOrderProcessing(selKey)) {
+          Globals.showWarningSnackBar(
+            'Pesanan ini sedang diproses ke mesin lain, mohon tunggu...',
+          );
+          return;
+        }
+        await _confirmAndAssign(_selectedOrderItem!, machineId, displayName);
       }
       return;
     }
@@ -1930,8 +2170,8 @@ class _PengeringContentState extends State<PengeringContent> {
     final bool isPriorityBooking = service.isBookingPriorityActive(machine.name) ||
         service.isBookingPriorityActive(displayName);
 
-    if (isBooking || (isPriorityBooking && customerName.isNotEmpty)) {
-      final remainStr = (entry?['remain_time'] ?? '').toString();
+    if (!isRunning && !isDetecting && (isBooking || (isPriorityBooking && customerName.isNotEmpty))) {
+      final remainStr = (liveEntry?['remain_time'] ?? '').toString();
       final String timeInfo = isPriorityBooking
           ? ' (${service.getBookingPriorityRemainingFormatted(machine.name)} tersisa)'
           : (remainStr.isNotEmpty && remainStr != '--:--' ? ' ($remainStr tersisa)' : '');
@@ -1981,48 +2221,69 @@ class _PengeringContentState extends State<PengeringContent> {
       );
 
       if (cancelBooking == true) {
-        await _cancelBookingAndRestoreQueue(machine, displayName, customerName);
+        final int? activeOrderId = (liveEntry?['order_id'] as num?)?.toInt();
+        await _cancelBookingAndRestoreQueue(
+          machine,
+          displayName,
+          customerName,
+          orderId: activeOrderId,
+        );
       }
       return;
     }
 
     // 3. Otherwise (Machine is RUNNING, DETECTING, COMPLETED, or OCCUPIED after 5 min) -> trigger action dialog
-    _showActionDialog(machine, displayName, machineStatus, state, entry);
+    await _showActionDialog(machine, displayName, liveMachineStatus, liveState, liveEntry);
   }
 
   Future<void> _cancelBookingAndRestoreQueue(
     MachineModel machine,
     String displayName,
-    String customerName,
-  ) async {
+    String customerName, {
+    int? orderId,
+  }) async {
     final service = MachineStatusService.instance;
     final int machineId = machine.id ?? 0;
-
-    service.setActivating(machineId, true);
-    service.clearBookingPriority(machine.name);
-    service.clearBookingPriority(displayName);
-
-    service.updateMachineStatusOptimistic(
-      machine.name,
-      status: 'ready',
-      customerName: '',
-      customerPhone: '',
-      state: 'Ready',
-      runState: 'Idle',
+    final canon = MachineStatusService.canonicalKey(
+      machine.name.isNotEmpty ? machine.name : displayName,
     );
+    final int? resolvedOrderId = orderId ??
+        (service.activeBookings[canon]?['orderId'] as num?)?.toInt();
+
+    if (!service.tryAcquireOperationLocks(machineId)) {
+      Globals.showWarningSnackBar(
+        'Mesin $displayName sedang diproses, mohon tunggu sebentar...',
+      );
+      return;
+    }
 
     final String targetEntity = machine.name.isNotEmpty ? machine.name : displayName;
     try {
-      await service.stopMachineMonitoring(entityId: targetEntity);
-      await _db.cancelLatestUsageForMachine(machineId: machineId, customerName: customerName);
-      _activeBookings.remove(machine.name);
-      _activeBookings.remove(displayName);
+      final stopRes = await service.stopMachineMonitoring(
+        entityId: targetEntity,
+        onlyIfBooking: true,
+      );
+      if (stopRes['success'] != true) {
+        Globals.showErrorSnackBar(
+          'Gagal membatalkan booking di server IoT (${stopRes['error'] ?? 'Koneksi error'}).',
+        );
+        return;
+      }
+      service.clearActiveBooking(machine.name);
+      service.clearActiveBooking(displayName);
+      service.clearBookingPriority(machine.name);
+      service.clearBookingPriority(displayName);
+      await _db.cancelLatestUsageForMachine(
+        machineId: machineId,
+        customerName: customerName,
+        orderId: resolvedOrderId,
+      );
       await _loadActiveOrders();
       Globals.showSuccessSnackBar('Booking pengering $displayName berhasil dibatalkan. Pesanan $customerName telah dikembalikan ke antrean.');
     } catch (e) {
       Globals.showErrorSnackBar('Gagal membatalkan booking: $e');
     } finally {
-      service.setActivating(machineId, false);
+      service.releaseOperationLocks(machineId);
       if (mounted) setState(() {});
     }
   }
@@ -2034,105 +2295,187 @@ class _PengeringContentState extends State<PengeringContent> {
     String state,
     dynamic entry,
   ) async {
-    final String customerName = (entry?['customer_name'] ?? '').toString();
-    String customerPhone = (entry?['customer_phone'] ?? '').toString();
-    final bool waSent = entry?['wa_sent'] == true;
+    final String customerName = _cleanCustomerName(entry?['customer_name']);
+    String customerPhone = (entry?['customer_phone'] ?? '').toString().trim();
+    final int? activeOrderId = (entry?['order_id'] as num?)?.toInt();
 
-    final String currentCleanName = displayName.trim().toLowerCase();
-    final String currentMachineName = machine.name.trim().toLowerCase();
+    bool orderWaAlreadySent = false;
+    if (activeOrderId != null && activeOrderId > 0) {
+      orderWaAlreadySent = await _db.isOrderWaCompletionSent(activeOrderId);
+    }
+
+    final String currentCanon = MachineStatusService.canonicalKey(
+      machine.name.isNotEmpty ? machine.name : displayName,
+    );
+    final String normCustomerPhone = DatabaseHelper.normalizePhone(customerPhone);
     final Set<String> otherMachinesSet = {};
+    final Set<String> seenOtherCanons = {};
 
-    // 1. Cross-check active machines across all live in-memory IoT statuses (washers & dryers)
+    // 1. Cross-check ONLY actively running / occupied companion machines (same order_id when known)
     final allStatuses = MachineStatusService.instance.states;
     allStatuses.forEach((key, val) {
-      if (val is Map<String, dynamic>) {
+      if (val is Map) {
+        final otherCanon = MachineStatusService.canonicalKey(
+          (val['name'] ?? key).toString(),
+        );
+        if (otherCanon.isEmpty || otherCanon == currentCanon || seenOtherCanons.contains(otherCanon)) {
+          return;
+        }
+        seenOtherCanons.add(otherCanon);
+
         final cName = (val['customer_name'] ?? '').toString().trim();
+        if (cName.isEmpty || cName == '-' || cName == 'null') return;
+
+        if (val['is_completed'] == true || val['wa_sent'] == true) return;
+        final otherState = (val['state'] ?? 'Ready').toString().toUpperCase();
+        final otherRunState = (val['run_state'] ?? 'Idle').toString();
+        final otherStatus = (val['status'] ?? 'ready').toString().toLowerCase();
+        final otherIsPause = otherRunState.toLowerCase().contains('pause') ||
+            otherState.contains('PAUSE');
+        final bool otherIsActive = _isRunStateActive(
+              otherState,
+              otherRunState,
+              isPause: otherIsPause,
+              isCompleted: false,
+            ) ||
+            otherIsPause ||
+            otherStatus == 'unready';
+        if (!otherIsActive) return;
+
+        final int? otherOrderId = (val['order_id'] as num?)?.toInt();
         final cPhone = (val['customer_phone'] ?? '').toString().trim();
-        final isMatch = (customerName.isNotEmpty &&
-                customerName != '-' &&
-                customerName != 'null' &&
-                cName.toLowerCase() == customerName.toLowerCase()) ||
-            (customerPhone.isNotEmpty &&
-                cPhone.isNotEmpty &&
-                cPhone == customerPhone);
+        final normOtherPhone = DatabaseHelper.normalizePhone(cPhone);
+
+        bool isMatch = false;
+        if (activeOrderId != null && activeOrderId > 0 && otherOrderId != null && otherOrderId > 0) {
+          isMatch = (otherOrderId == activeOrderId);
+        } else if (normCustomerPhone.isNotEmpty && normOtherPhone.isNotEmpty) {
+          isMatch = (normCustomerPhone == normOtherPhone);
+        } else if (customerName.isNotEmpty &&
+            customerName != '-' &&
+            customerName != 'null' &&
+            cName.toLowerCase() == customerName.toLowerCase()) {
+          if (normCustomerPhone.isEmpty || normOtherPhone.isEmpty || normCustomerPhone == normOtherPhone) {
+            isMatch = true;
+          }
+        }
 
         if (isMatch) {
-          final mDisp = (val['name'] ?? key).toString().replaceAll('_', ' ').trim();
-          if (mDisp.toLowerCase() != currentCleanName &&
-              mDisp.toLowerCase() != currentMachineName) {
-            if (cName.isNotEmpty && cName != '-' && cName != 'null') {
-              otherMachinesSet.add(mDisp);
-            }
-          }
+          final mDisp = (val['name'] ?? key)
+              .toString()
+              .replaceFirst(RegExp(r'^sensor\.', caseSensitive: false), '')
+              .replaceAll('_', ' ')
+              .trim();
+          otherMachinesSet.add(mDisp);
         }
       }
     });
 
-    // 2. Query active orders & pending cycles in SQLite database
+    // 2. Query active orders & pending cycles using decrypted OrderRepository
     int pendingOrderCycles = 0;
     final List<String> pendingBreakdowns = [];
 
-    if (customerName.isNotEmpty && customerName != '-' && customerName != 'null') {
+    if ((activeOrderId != null && activeOrderId > 0) ||
+        (customerName.isNotEmpty && customerName != '-' && customerName != 'null')) {
       try {
         final db = await _db.database;
-        final cutoff = DateTime.now().subtract(const Duration(hours: 48)).toIso8601String();
-        final activeOrders = await db.rawQuery(
-          'SELECT id FROM orders WHERE customer_name = ? AND LOWER(status) NOT IN ("completed", "bypass clear", "cancelled") AND order_date >= ?',
-          [customerName, cutoff],
-        );
+        final cutoffDate = DateTime.now().subtract(const Duration(hours: 48));
+        final allOrders = await _orderRepo.getAllOrders();
 
-        for (final o in activeOrders) {
-          final orderId = o['id'] as int;
-          final items = await db.rawQuery(
-            '''
-            SELECT oi.item_name, oi.quantity, t.machine_type
-            FROM order_items oi
-            LEFT JOIN transactions t ON oi.item_id = t.id
-            WHERE oi.order_id = ?
-            ''',
-            [orderId],
-          );
+        final List<Order> matchedOrders;
+        if (activeOrderId != null && activeOrderId > 0) {
+          matchedOrders = allOrders.where((o) => o.id == activeOrderId).toList();
+        } else {
+          matchedOrders = allOrders.where((o) {
+            final st = o.status.toLowerCase();
+            if (st == 'completed' || st == 'bypass clear' || st == 'cancelled') {
+              return false;
+            }
+            final oDate = _parseOrderDate(o.orderDate);
+            if (oDate.isBefore(cutoffDate)) return false;
+            return DatabaseHelper.doesLegacyOrderMatchCustomer(
+              orderName: o.customerName,
+              orderPhone: o.customerPhone,
+              custName: customerName,
+              custPhone: customerPhone,
+            );
+          }).toList();
+        }
+
+        for (final order in matchedOrders) {
+          final orderId = order.id;
+          if (orderId == null) continue;
+
+          if (customerPhone.isEmpty &&
+              order.customerPhone != null &&
+              order.customerPhone!.trim().isNotEmpty) {
+            customerPhone = order.customerPhone!.trim();
+          }
+          if (!orderWaAlreadySent) {
+            orderWaAlreadySent = await _db.isOrderWaCompletionSent(orderId);
+          }
 
           int orderWashCount = 0;
           int orderDryCount = 0;
 
-          for (final it in items) {
-            final qty = (it['quantity'] as num?)?.toInt() ?? 1;
-            final mType = (it['machine_type'] as String?)?.toLowerCase();
-            final iName = (it['item_name'] as String?)?.toLowerCase() ?? '';
+          for (final it in order.items) {
+            final qty = it.quantity;
+            final mType = (it.machineType ?? '').toLowerCase().trim();
+            final iName = it.itemName.toLowerCase();
             if (mType == 'paket_cuci_kering') {
               orderWashCount += qty;
               orderDryCount += qty;
-            } else if (mType == 'cuci' || iName.contains('cuci') || iName.contains('wash')) {
+            } else if (mType == 'cuci') {
               orderWashCount += qty;
-            } else if (mType == 'pengering' || iName.contains('kering') || iName.contains('pengering') || iName.contains('dry')) {
+            } else if (mType == 'pengering') {
               orderDryCount += qty;
+            } else if (mType.isEmpty) {
+              final isIron = iName.contains('gosok') ||
+                  iName.contains('setrika') ||
+                  iName.contains('iron') ||
+                  iName.contains('lipat');
+              if (!isIron) {
+                final hasWash = iName.contains('cuci') || iName.contains('wash') || iName.contains('basah');
+                final hasDry = iName.contains('kering') || iName.contains('pengering') || iName.contains('dry');
+                if (hasWash && hasDry) {
+                  orderWashCount += qty;
+                  orderDryCount += qty;
+                } else if (hasDry) {
+                  orderDryCount += qty;
+                } else if (hasWash) {
+                  orderWashCount += qty;
+                }
+              }
             }
           }
 
           if ((orderWashCount + orderDryCount) == 0) continue;
 
-          final usedWashRows = await db.rawQuery(
+          final usageRows = await db.rawQuery(
             '''
-            SELECT COUNT(*) as cnt
+            SELECT muh.machine_name, m.machine_type
             FROM machine_usage_history muh
             LEFT JOIN machines m ON muh.machine_id = m.id
-            WHERE muh.order_id = ? AND (muh.status = 'Success' OR muh.status = 'Bypass Clear') AND (m.machine_type = 'cuci' OR muh.machine_name LIKE '%cuci%' OR muh.machine_name LIKE '%wash%' OR muh.machine_name LIKE '%Bypass Clear (Cuci)%')
+            WHERE muh.order_id = ? AND muh.status IN ('Success', 'Bypass Clear')
             ''',
             [orderId],
           );
-          final usedWashCycles = usedWashRows.isNotEmpty ? (usedWashRows.first['cnt'] as int? ?? 0) : 0;
 
-          final usedDryRows = await db.rawQuery(
-            '''
-            SELECT COUNT(*) as cnt
-            FROM machine_usage_history muh
-            LEFT JOIN machines m ON muh.machine_id = m.id
-            WHERE muh.order_id = ? AND (muh.status = 'Success' OR muh.status = 'Bypass Clear') AND (m.machine_type = 'pengering' OR muh.machine_name LIKE '%kering%' OR muh.machine_name LIKE '%pengering%' OR muh.machine_name LIKE '%dry%' OR muh.machine_name LIKE '%Bypass Clear (Pengering)%')
-            ''',
-            [orderId],
-          );
-          final usedDryCycles = usedDryRows.isNotEmpty ? (usedDryRows.first['cnt'] as int? ?? 0) : 0;
+          int usedWashCycles = 0;
+          int usedDryCycles = 0;
+          for (final u in usageRows) {
+            final uType = (u['machine_type']?.toString() ?? '').toLowerCase().trim();
+            final uName = (u['machine_name']?.toString() ?? '').toLowerCase();
+            if (uType == 'pengering') {
+              usedDryCycles++;
+            } else if (uType == 'cuci') {
+              usedWashCycles++;
+            } else if (uName.contains('pengering') || uName.contains('kering') || uName.contains('dry')) {
+              usedDryCycles++;
+            } else if (uName.contains('cuci') || uName.contains('wash')) {
+              usedWashCycles++;
+            }
+          }
 
           final remainingWash = (orderWashCount - usedWashCycles).clamp(0, 999999);
           final remainingDry = (orderDryCount - usedDryCycles).clamp(0, 999999);
@@ -2153,26 +2496,22 @@ class _PengeringContentState extends State<PengeringContent> {
       }
     }
 
+    final bool waSent = (entry?['wa_sent'] == true) || orderWaAlreadySent;
     final List<String> otherMachines = otherMachinesSet.toList();
     final bool isFinalCycle = otherMachines.isEmpty && pendingOrderCycles == 0;
 
-    // If phone is missing in IoT state, look up phone number from local SQLite DB
+    // If phone is still missing, look up from decrypted customers list
     if (customerPhone.isEmpty && customerName.isNotEmpty && customerName != '-' && customerName != 'null') {
       try {
-        final db = await _db.database;
-        final res = await db.rawQuery(
-          'SELECT customer_phone FROM orders WHERE customer_name = ? AND customer_phone IS NOT NULL AND customer_phone != "" ORDER BY id DESC LIMIT 1',
-          [customerName],
+        final allCustomers = await _db.getAllCustomers();
+        final matchedCust = DatabaseHelper.findCustomerInList(
+          allCustomers,
+          name: customerName,
         );
-        if (res.isNotEmpty && res.first['customer_phone'] != null) {
-          customerPhone = res.first['customer_phone'].toString();
-        } else {
-          final custRes = await db.rawQuery(
-            'SELECT phone FROM customers WHERE name = ? AND phone IS NOT NULL AND phone != "" LIMIT 1',
-            [customerName],
-          );
-          if (custRes.isNotEmpty && custRes.first['phone'] != null) {
-            customerPhone = custRes.first['phone'].toString();
+        if (matchedCust != null) {
+          final rawPhone = matchedCust['phone']?.toString() ?? '';
+          if (rawPhone.isNotEmpty) {
+            customerPhone = DbEncryptionHelper.decrypt(rawPhone).trim();
           }
         }
       } catch (_) {}
@@ -2186,11 +2525,11 @@ class _PengeringContentState extends State<PengeringContent> {
     // Check if new customer needs phone number input
     final bool needsPhoneInput =
         isReplacing &&
-        (newOrder.customerPhone == null ||
-            newOrder.customerPhone!.trim().isEmpty);
+        DatabaseHelper.normalizePhone(newOrder.customerPhone).isEmpty;
 
-    // WA options: Default to ON if WA completion hasn't been sent yet for this machine
-    bool sendWa = !waSent;
+    // WA options: Default ON only when WA hasn't been sent yet AND this is the final cycle
+    bool sendWa = !waSent && isFinalCycle;
+    bool userToggledSendWa = false;
     bool isCustomMessage = false;
 
     final prefs = await SharedPreferences.getInstance();
@@ -2205,7 +2544,7 @@ class _PengeringContentState extends State<PengeringContent> {
           ? customerPhone.substring(3)
           : (customerPhone.startsWith('0') ? customerPhone.substring(1) : customerPhone),
     );
-    final TextEditingController newPhoneCtrl = TextEditingController(text: '8');
+    final TextEditingController newPhoneCtrl = TextEditingController();
     final TextEditingController msgCtrl = TextEditingController(text: defaultTemplate);
 
     if (!mounted) return;
@@ -2517,7 +2856,10 @@ class _PengeringContentState extends State<PengeringContent> {
                                     // Header Toggle Row
                                     InkWell(
                                       borderRadius: const BorderRadius.vertical(top: Radius.circular(15)),
-                                      onTap: () => setModalState(() => sendWa = !sendWa),
+                                      onTap: () => setModalState(() {
+                                        sendWa = !sendWa;
+                                        if (sendWa) userToggledSendWa = true;
+                                      }),
                                       child: Padding(
                                         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                                         child: Row(
@@ -2560,7 +2902,10 @@ class _PengeringContentState extends State<PengeringContent> {
                                               value: sendWa,
                                               activeThumbColor: const Color(0xFF16A34A),
                                               activeTrackColor: const Color(0xFF86EFAC),
-                                              onChanged: (v) => setModalState(() => sendWa = v),
+                                              onChanged: (v) => setModalState(() {
+                                                sendWa = v;
+                                                if (v) userToggledSendWa = true;
+                                              }),
                                             ),
                                           ],
                                         ),
@@ -2866,6 +3211,7 @@ class _PengeringContentState extends State<PengeringContent> {
                                         keyboardType: TextInputType.phone,
                                         decoration: InputDecoration(
                                           labelText: 'Nomor WhatsApp Baru',
+                                          hintText: '81234567890',
                                           prefixText: '+62 ',
                                           prefixStyle: const TextStyle(fontWeight: FontWeight.bold, color: Colors.black),
                                           border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
@@ -2908,99 +3254,122 @@ class _PengeringContentState extends State<PengeringContent> {
                           const Spacer(),
                           ElevatedButton(
                             onPressed: () async {
-                              Navigator.pop(ctx); // Close dialog
-
                               final service = MachineStatusService.instance;
                               final int machineId = machine.id ?? 0;
-                              service.setActivating(machineId, true);
+                              final String? replaceOrderKey = (isReplacing && newOrder != null)
+                                  ? (_selectedOrderItem?['key']?.toString() ??
+                                      (newOrder.id != null
+                                          ? '${newOrder.id}_replace'
+                                          : null))
+                                  : null;
+
+                              if (!service.tryAcquireOperationLocks(
+                                machineId,
+                                orderKey: replaceOrderKey,
+                              )) {
+                                Globals.showWarningSnackBar(
+                                  'Mesin ${machine.name} atau pesanan ini sedang diproses, mohon tunggu...',
+                                );
+                                return;
+                              }
+
+                              Navigator.pop(ctx); // Close dialog
 
                               try {
                                 String activePhone = customerPhone;
                                 if (activePhoneCtrl.text.trim().isNotEmpty) {
-                                  final input = activePhoneCtrl.text.trim();
-                                  activePhone = input.startsWith('+62')
-                                      ? input
-                                      : (input.startsWith('0') ? '+62${input.substring(1)}' : '+62$input');
+                                  final formattedActive = DatabaseHelper.formatPhoneForStorage(
+                                    activePhoneCtrl.text.trim(),
+                                  );
+                                  if (DatabaseHelper.normalizePhone(formattedActive).isNotEmpty) {
+                                    activePhone = formattedActive;
+                                  }
                                 }
 
                                 final String messageToSend = msgCtrl.text.trim();
-                                final String? customMsg = messageToSend.isNotEmpty ? messageToSend : null;
+                                final bool isEditedCustom = isCustomMessage ||
+                                    (messageToSend.isNotEmpty && messageToSend != defaultTemplate.trim());
+                                final String? customMsg = (sendWa && isEditedCustom && messageToSend.isNotEmpty)
+                                    ? messageToSend
+                                    : null;
+                                final bool forceSendWa = sendWa && userToggledSendWa;
 
-                                if (isReplacing) {
+                                if (isReplacing && newOrder != null) {
+                                  Order orderToAssign = newOrder;
                                   String finalPhone = newOrder.customerPhone ?? '';
-                                  if (needsPhoneInput) {
-                                    finalPhone = '+62${newPhoneCtrl.text.trim()}';
-                                    // Update order in SQLite database
-                                    final db = await _db.database;
-                                    await db.rawUpdate(
-                                      'UPDATE orders SET customer_phone = ? WHERE id = ?',
-                                      [finalPhone, newOrder.id],
+                                  if (needsPhoneInput && newPhoneCtrl.text.trim().isNotEmpty && newOrder.id != null) {
+                                    final savedPhone = await _db.updateOrderCustomerPhone(
+                                      newOrder.id!,
+                                      newPhoneCtrl.text.trim(),
                                     );
-                                    // Update active order item in local memory state
-                                    final updatedOrder = newOrder.copyWith(
-                                      customerPhone: finalPhone,
-                                    );
-                                    _selectedOrderItem!['order'] = updatedOrder;
+                                    if (savedPhone.isNotEmpty) {
+                                      finalPhone = savedPhone;
+                                      orderToAssign = newOrder.copyWith(customerPhone: finalPhone);
+                                      if (_selectedOrderItem != null) {
+                                        _selectedOrderItem!['order'] = orderToAssign;
+                                      }
+                                    }
                                   }
 
-                                  // Complete local SQLite state trigger immediately
-                                  await _handleSuccessfulStart(
-                                    _selectedOrderItem!['order'] as Order,
-                                    machineId,
-                                    machine,
+                                  final res = await _executeWithQuotaReservation(
+                                    machine: machine,
+                                    order: orderToAssign,
+                                    serviceCategory: 'pengering',
+                                    backendAction: () => service.replaceCustomer(
+                                      entityId: machine.name,
+                                      newCustomerName: orderToAssign.customerName,
+                                      newCustomerPhone: finalPhone.isNotEmpty ? finalPhone : null,
+                                      newOrderId: orderToAssign.id,
+                                      sendWaToPrevious: sendWa,
+                                      waMessage: customMsg,
+                                      previousCustomerPhone: activePhone.isNotEmpty ? activePhone : null,
+                                      forceSendWa: forceSendWa,
+                                      durationMinutes: 0,
+                                    ),
                                   );
-                                  Globals.showSuccessSnackBar(
-                                    'Mesin pengering ${machine.name} berhasil diganti ke ${newOrder.customerName}!',
-                                  );
-                                  setState(() {
-                                    _selectedOrderItem = null;
-                                  });
 
-                                  // Call replaceCustomer in background
-                                  service.setBookingPriority(machine.name, durationSeconds: 300);
-                                  service.replaceCustomer(
-                                    entityId: machine.name,
-                                    newCustomerName: newOrder.customerName,
-                                    newCustomerPhone: finalPhone,
-                                    sendWaToPrevious: sendWa,
-                                    waMessage: customMsg,
-                                    previousCustomerPhone: activePhone,
-                                  ).then((res) {
-                                    if (res['success'] != true) {
-                                      Globals.showErrorSnackBar('Info IoT: ${res['error']}');
+                                  if (res['success'] == true) {
+                                    if (mounted) {
+                                      setState(() {
+                                        _selectedOrderItem = null;
+                                      });
                                     }
-                                  }).catchError((e) {
-                                    Globals.showErrorSnackBar('Koneksi IoT error: $e');
-                                  }).whenComplete(() {
-                                    service.setActivating(machineId, false);
-                                    if (mounted) setState(() {});
-                                  });
+                                    Globals.showSuccessSnackBar(
+                                      'Mesin pengering ${machine.name} berhasil diganti ke ${orderToAssign.customerName}!',
+                                    );
+                                  } else if (res['quota_rejected'] == true) {
+                                    Globals.showErrorSnackBar(
+                                      res['error']?.toString() ??
+                                          'Kuota pengering untuk ${orderToAssign.customerName} sudah habis.',
+                                    );
+                                  } else {
+                                    Globals.showErrorSnackBar(
+                                      'Gagal mengganti pelanggan di server IoT (${res['error']}). Pesanan dikembalikan ke antrean.',
+                                    );
+                                  }
                                 } else {
-                                  // Just finish the monitoring (Selesaikan) immediately
-                                  service.clearBookingPriority(machine.name);
-                                  Globals.showSuccessSnackBar(
-                                    'Mesin pengering ${machine.name} berhasil diselesaikan!',
-                                  );
-
-                                  service.finishAndNotify(
+                                  final res = await service.finishAndNotify(
                                     entityId: machine.name,
                                     sendWa: sendWa,
                                     waMessage: customMsg,
-                                    customerPhone: activePhone,
-                                  ).then((res) {
-                                    if (res['success'] != true) {
-                                      Globals.showErrorSnackBar('Info IoT: ${res['error']}');
-                                    }
-                                  }).catchError((e) {
-                                    Globals.showErrorSnackBar('Koneksi IoT error: $e');
-                                  }).whenComplete(() {
-                                    service.setActivating(machineId, false);
-                                    if (mounted) setState(() {});
-                                  });
+                                    customerPhone: activePhone.isNotEmpty ? activePhone : null,
+                                    forceSendWa: forceSendWa,
+                                  );
+                                  if (res['success'] == true) {
+                                    Globals.showSuccessSnackBar(
+                                      'Mesin pengering ${machine.name} berhasil diselesaikan!',
+                                    );
+                                  } else {
+                                    Globals.showErrorSnackBar('Info IoT: ${res['error']}');
+                                  }
                                 }
                               } catch (e) {
                                 Globals.showErrorSnackBar('Error: $e');
-                                service.setActivating(machineId, false);
+                              } finally {
+                                service.releaseOperationLocks(
+                                  machineId,
+                                  orderKey: replaceOrderKey,
+                                );
                                 if (mounted) setState(() {});
                               }
                             },
@@ -3057,45 +3426,66 @@ class _PengeringContentState extends State<PengeringContent> {
     required String name,
     required String phone,
     Order? order,
+    String? orderKey,
   }) async {
     final service = MachineStatusService.instance;
     final int machineId = machine.id ?? 0;
+    final String effectiveOrderKey = (orderKey != null && orderKey.isNotEmpty)
+        ? orderKey
+        : (order?.id != null ? '${order!.id}_0' : '');
 
-    service.setActivating(machineId, true);
+    if (!service.tryAcquireOperationLocks(
+      machineId,
+      orderKey: effectiveOrderKey,
+    )) {
+      Globals.showWarningSnackBar(
+        'Mesin ${machine.name} atau pesanan ini sedang diproses, mohon tunggu...',
+      );
+      return;
+    }
+
     try {
-      // 1. Immediately record in database and update active orders list (no await on network!)
-      if (order != null) {
-        await _handleSuccessfulStart(order, machineId, machine);
-      } else {
+      final custDisplayName = name.isNotEmpty ? name : 'Pelanggan';
+      final res = await _executeWithQuotaReservation(
+        machine: machine,
+        order: order,
+        serviceCategory: 'pengering',
+        backendAction: () => service.startMachineMonitoring(
+          entityId: machine.name,
+          customerName: custDisplayName,
+          customerPhone: phone.isNotEmpty ? phone : null,
+          orderId: order?.id,
+          durationMinutes: 0, // 0 tells backend to use admin configured dryer duration (e.g. 45 min or Always ON)
+        ),
+      );
+
+      if (res['success'] == true) {
         Globals.showSuccessSnackBar(
-          'Monitoring mesin ${machine.name} berhasil dimulai!',
+          'Mesin ${machine.name} berhasil dinyalakan & dipantau!',
+        );
+        await NotificationService.instance.showNotification(
+          title: 'Mesin ${machine.name}',
+          body: 'Berhasil dinyalakan & dipantau',
+        );
+      } else if (res['quota_rejected'] == true) {
+        Globals.showErrorSnackBar(
+          res['error']?.toString() ??
+              'Kuota pengering untuk pesanan ini sudah habis.',
+        );
+      } else {
+        Globals.showErrorSnackBar(
+          'Gagal menyalakan pengering di server IoT (${res['error']}). Pesanan dikembalikan ke antrean.',
         );
       }
     } catch (e) {
-      Globals.showErrorSnackBar('Gagal menyimpan ke database lokal: $e');
-    }
-
-    // 2. Fire-and-forget the API call in the background (uses admin configured dryer duration or Always ON)
-    final custDisplayName = name.isNotEmpty ? name : 'Pelanggan';
-    _activeBookings[machine.name] = custDisplayName;
-    _activeBookings[machine.name.replaceAll(' ', '_')] = custDisplayName;
-    service.setBookingPriority(machine.name, durationSeconds: 300);
-    service.startMachineMonitoring(
-      entityId: machine.name,
-      customerName: custDisplayName,
-      customerPhone: phone.isNotEmpty ? phone : null,
-      orderId: order?.id,
-      durationMinutes: 0, // 0 tells backend to use admin configured dryer duration (e.g. 45 min or Always ON)
-    ).then((res) {
-      if (res['success'] != true) {
-        Globals.showErrorSnackBar('Info IoT: ${res['error']}');
-      }
-    }).catchError((e) {
       Globals.showErrorSnackBar('Koneksi IoT error: $e');
-    }).whenComplete(() {
-      service.setActivating(machineId, false);
+    } finally {
+      service.releaseOperationLocks(
+        machineId,
+        orderKey: effectiveOrderKey,
+      );
       if (mounted) setState(() {});
-    });
+    }
   }
 
   Future<void> _confirmAndAssign(
@@ -3170,6 +3560,7 @@ class _PengeringContentState extends State<PengeringContent> {
       customServiceCtrl.text = defaultService;
     }
 
+    bool assignDialogPopped = false;
     final bool? confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) {
@@ -3480,7 +3871,11 @@ class _PengeringContentState extends State<PengeringContent> {
                       children: [
                         Expanded(
                           child: OutlinedButton(
-                            onPressed: () => Navigator.pop(ctx, false),
+                            onPressed: () {
+                              if (assignDialogPopped) return;
+                              assignDialogPopped = true;
+                              Navigator.pop(ctx, false);
+                            },
                             style: OutlinedButton.styleFrom(
                               padding: const EdgeInsets.symmetric(vertical: 12),
                               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
@@ -3493,7 +3888,11 @@ class _PengeringContentState extends State<PengeringContent> {
                         Expanded(
                           flex: 2,
                           child: ElevatedButton.icon(
-                            onPressed: () => Navigator.pop(ctx, true),
+                            onPressed: () {
+                              if (assignDialogPopped) return;
+                              assignDialogPopped = true;
+                              Navigator.pop(ctx, true);
+                            },
                             icon: Icon(printLabel ? Icons.print_rounded : Icons.play_arrow_rounded, size: 18),
                             label: Text(
                               printLabel ? 'Mulai & Cetak Label' : 'Ya, Mulai Mesin',
@@ -3520,6 +3919,15 @@ class _PengeringContentState extends State<PengeringContent> {
     );
 
     if (confirm != true) return;
+
+    final service = MachineStatusService.instance;
+    final String orderKey = (item['key'] ?? '${order.id ?? 0}_0').toString();
+    if (service.isActivating(machineId) || service.isOrderProcessing(orderKey)) {
+      Globals.showWarningSnackBar(
+        'Mesin atau pesanan ini sedang diproses, mohon tunggu...',
+      );
+      return;
+    }
 
     // Clear selection immediately
     setState(() {
@@ -3550,80 +3958,113 @@ class _PengeringContentState extends State<PengeringContent> {
       name: order.customerName,
       phone: order.customerPhone ?? '',
       order: order,
+      orderKey: orderKey,
     );
   }
 
-  Future<void> _handleSuccessfulStart(
-    Order order,
-    int machineId,
-    MachineModel machine,
-  ) async {
-    final now = DateTime.now();
-    try {
-      final dbOrder = order.id != null ? await _db.getOrder(order.id!) : null;
+  /// Atomically reserves dryer quota before calling [backendAction], verifies
+  /// server state after timeouts to avoid split-brain, and confirms or cancels
+  /// the reserved usage by row ID.
+  Future<Map<String, dynamic>> _executeWithQuotaReservation({
+    required MachineModel machine,
+    required Order? order,
+    required String serviceCategory,
+    required Future<Map<String, dynamic>> Function() backendAction,
+  }) async {
+    final service = MachineStatusService.instance;
+    final int machineId = machine.id ?? 0;
+    int? reservedHistoryId;
+    int remainingAfter = 0;
 
-      int totalWashingQty = 0;
-      int usedWashingQty = 0;
-      if (dbOrder != null) {
-        totalWashingQty = dbOrder.items
-            .where((it) {
-              final name = it.itemName.toLowerCase();
-              return it.machineType == 'pengering' ||
-                  it.machineType == 'paket_cuci_kering' ||
-                  name.contains('kering') ||
-                  name.contains('pengering') ||
-                  name.contains('dry');
-            })
-            .fold<int>(0, (s, it) => s + it.quantity);
-
-        final db = await _db.database;
-        final usageCount = await db.rawQuery(
-          '''
-          SELECT COUNT(*) as cnt
-          FROM machine_usage_history muh
-          LEFT JOIN machines m ON muh.machine_id = m.id
-          WHERE muh.order_id = ? AND (muh.status = 'Success' OR muh.status = 'Bypass Clear') AND (m.machine_type = 'pengering' OR muh.machine_name LIKE '%pengering%' OR muh.machine_name LIKE '%dry%' OR muh.machine_name LIKE '%Bypass Clear (Pengering)%')
-          ''',
-          [order.id],
-        );
-        usedWashingQty = usageCount.isNotEmpty
-            ? (usageCount[0]['cnt'] as int)
-            : 0;
-      }
-      int remainingWashingQty = (totalWashingQty - usedWashingQty - 1).clamp(
-        0,
-        999999,
-      );
-
-      final machineName =
-          (await _db.getMachine(machineId))?.name ?? 'Kering $machineId';
-
-      await _db.recordMachineUsage(
-        orderId: order.id!,
+    if (order?.id != null) {
+      final reserveRes = await _db.reserveMachineUsageWithQuotaCheck(
+        orderId: order!.id!,
         machineId: machineId,
-        machineName: machineName,
+        machineName: machine.name,
         customerName: order.customerName,
-        startedAt: now,
-        status: 'Success',
+        serviceCategory: serviceCategory,
+        startedAt: DateTime.now(),
       );
+      if (reserveRes['ok'] != true) {
+        if (mounted) await _loadActiveOrders();
+        return {
+          'success': false,
+          'quota_rejected': true,
+          'error': reserveRes['error'] ?? 'Kuota mesin sudah habis.',
+        };
+      }
+      reservedHistoryId = reserveRes['historyId'] as int;
+      remainingAfter = (reserveRes['remainingAfter'] as int?) ?? 0;
+    }
 
-      if (remainingWashingQty == 0) {
-        await _db.updateOrderMachineAssignment(order.id!, machineId, now);
+    Future<void> confirmIfReserved() async {
+      if (reservedHistoryId != null && order?.id != null) {
+        await _db.confirmReservedUsage(
+          historyId: reservedHistoryId!,
+          orderId: order!.id!,
+          machineId: machineId,
+          startedAt: DateTime.now(),
+          remainingAfter: remainingAfter,
+        );
+        if (mounted) await _loadActiveOrders();
+      }
+    }
+
+    Future<void> cancelIfReserved(String reason) async {
+      if (reservedHistoryId != null) {
+        await _db.cancelUsageById(
+          historyId: reservedHistoryId!,
+          reason: reason,
+        );
+        if (mounted) await _loadActiveOrders();
+      }
+    }
+
+    try {
+      final res = await backendAction();
+      bool confirmed = res['success'] == true;
+      final String msgLower = (res['message'] ?? '').toString().trim().toLowerCase();
+      final bool isDuplicateIdempotent =
+          confirmed && (msgLower == 'already_started' || msgLower == 'already_replaced');
+      if (!confirmed && res['timed_out'] == true) {
+        confirmed = await service.verifyMachineOrderActiveOnServer(
+          machine.name,
+          orderId: order?.id,
+          customerName: order?.customerName,
+        );
       }
 
-      if (mounted) {
-        await _loadActiveOrders();
+      if (isDuplicateIdempotent) {
+        // Backend confirmed the previous request already started/replaced this exact order —
+        // cancel the redundant second 'Sended' reservation so dryer quota is NEVER double-deducted!
+        await cancelIfReserved('Duplikat retry ($msgLower) — kuota tidak dipotong ulang');
+        return {'success': true, 'message': res['message'] ?? 'OK'};
+      } else if (confirmed) {
+        await confirmIfReserved();
+        return {'success': true, 'message': res['message'] ?? 'OK'};
+      } else {
+        await cancelIfReserved(
+          'Dibatalkan karena gagal IoT (${res['error'] ?? 'Unknown'})',
+        );
+        return {
+          'success': false,
+          'error': res['error'] ?? 'Gagal menghubungi server IoT',
+        };
       }
-
-      Globals.showSuccessSnackBar(
-        'Mesin ${machine.name} berhasil dinyalakan & dipantau!',
-      );
-      await NotificationService.instance.showNotification(
-        title: 'Mesin ${machine.name}',
-        body: 'Berhasil dinyalakan & dipantau',
-      );
     } catch (e) {
-      Globals.showErrorSnackBar('Gagal menyelesaikan proses mesin: $e');
+      if (MachineStatusService.isTimeoutOrTransportError(e)) {
+        final activeOnServer = await service.verifyMachineOrderActiveOnServer(
+          machine.name,
+          orderId: order?.id,
+          customerName: order?.customerName,
+        );
+        if (activeOnServer) {
+          await confirmIfReserved();
+          return {'success': true, 'message': 'Confirmed after timeout'};
+        }
+      }
+      await cancelIfReserved('Dibatalkan karena error koneksi: $e');
+      return {'success': false, 'error': e.toString()};
     }
   }
 

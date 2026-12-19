@@ -41,7 +41,10 @@ class _TambahItemGosokScreenState extends State<TambahItemGosokScreen> {
     });
   }
 
+  bool _isSavingItem = false;
+
   Future<void> _tambahItem() async {
+    if (_isSavingItem) return;
     final String nama = _namaController.text.trim();
     final String hargaText = _hargaPerKiloController.text.trim();
     
@@ -69,6 +72,7 @@ class _TambahItemGosokScreenState extends State<TambahItemGosokScreen> {
       return;
     }
 
+    _isSavingItem = true;
     final transaction = TransactionModel(
       nama: nama,
       harga: harga,
@@ -84,19 +88,25 @@ class _TambahItemGosokScreenState extends State<TambahItemGosokScreen> {
         _namaController.clear();
         _hargaPerKiloController.clear();
         _durasiController.clear();
-        _loadItems();
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Layanan setrika berhasil ditambahkan.'), backgroundColor: Colors.green),
-        );
-      } else {
+        await _loadItems();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Layanan setrika berhasil ditambahkan.'), backgroundColor: Colors.green),
+          );
+        }
+      } else if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Gagal menambahkan item.')),
         );
       }
     } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Terjadi kesalahan: $e')),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Terjadi kesalahan: $e')),
+        );
+      }
+    } finally {
+      _isSavingItem = false;
     }
   }
 

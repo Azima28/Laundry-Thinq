@@ -3,6 +3,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../transactions/user_repository.dart';
 import '../../utils/style_constants.dart';
 import '../../utils/globals.dart';
+import '../../utils/revenue_lock_manager.dart';
 
 class LaundrySettingsScreen extends StatefulWidget {
   const LaundrySettingsScreen({Key? key}) : super(key: key);
@@ -15,6 +16,7 @@ class _LaundrySettingsScreenState extends State<LaundrySettingsScreen> {
   final UserRepository _userRepo = UserRepository();
   bool _isAdmin = false;
   bool _loyaltyEnabled = true;
+  bool _revenueLockEnabled = true;
   int _loyaltyThreshold = 5;
   bool _isLoading = true;
 
@@ -44,13 +46,32 @@ class _LaundrySettingsScreenState extends State<LaundrySettingsScreen> {
       adminStatus = user?.role == 'admin';
     }
 
+    final lockEnabled = await RevenueLockManager.instance.loadLockSetting();
     setState(() {
       _isAdmin = adminStatus;
       _loyaltyEnabled = prefs.getBool('loyalty_program_enabled') ?? true;
+      _revenueLockEnabled = lockEnabled;
       _loyaltyThreshold = prefs.getInt('loyalty_wash_threshold') ?? 5;
       _thresholdController.text = _loyaltyThreshold.toString();
       _isLoading = false;
     });
+  }
+
+  Future<void> _onToggleRevenueLock(bool val) async {
+    if (!_isAdmin) {
+      final unlocked = await _promptAdminPassword();
+      if (!unlocked) return;
+      setState(() => _isAdmin = true);
+    }
+    await RevenueLockManager.instance.setLockEnabled(val);
+    if (mounted) {
+      setState(() => _revenueLockEnabled = val);
+      Globals.showSuccessSnackBar(
+        val
+            ? 'Kunci total nominal diaktifkan untuk kasir.'
+            : 'Kunci total nominal dinonaktifkan — semua nominal tampil terbuka.',
+      );
+    }
   }
 
   /// Verification Modal for Admin Password
@@ -583,7 +604,105 @@ class _LaundrySettingsScreenState extends State<LaundrySettingsScreen> {
                       ),
                       const SizedBox(height: 20),
 
-                      // 2. Hardware & Dryer Management Link
+                      // 2. Revenue Lock Feature Toggle Card
+                      Container(
+                        padding: const EdgeInsets.all(24),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(color: StyleConstants.borderLight),
+                          boxShadow: [
+                            BoxShadow(
+                              color: const Color(0xFF0F172A).withValues(alpha: 0.03),
+                              blurRadius: 12,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.all(10),
+                                  decoration: BoxDecoration(
+                                    color: (_revenueLockEnabled ? const Color(0xFF7C3AED) : const Color(0xFF10B981))
+                                        .withValues(alpha: 0.12),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Icon(
+                                    _revenueLockEnabled ? Icons.lock_rounded : Icons.lock_open_rounded,
+                                    color: _revenueLockEnabled ? const Color(0xFF7C3AED) : const Color(0xFF059669),
+                                    size: 22,
+                                  ),
+                                ),
+                                const SizedBox(width: 14),
+                                const Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        'Kunci Total Nominal & Pendapatan',
+                                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: StyleConstants.textHeading),
+                                      ),
+                                      SizedBox(height: 2),
+                                      Text(
+                                        'Aktifkan atau nonaktifkan penguncian password untuk total nominal di aplikasi',
+                                        style: TextStyle(fontSize: 12, color: StyleConstants.textMuted),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Switch(
+                                  value: _revenueLockEnabled,
+                                  activeThumbColor: const Color(0xFF7C3AED),
+                                  activeTrackColor: const Color(0xFFDDD6FE),
+                                  onChanged: _onToggleRevenueLock,
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 14),
+                            Container(
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(
+                                color: _revenueLockEnabled ? const Color(0xFFF5F3FF) : const Color(0xFFECFDF5),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: _revenueLockEnabled ? const Color(0xFFDDD6FE) : const Color(0xFFA7F3D0),
+                                ),
+                              ),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Icon(
+                                    _revenueLockEnabled ? Icons.shield_rounded : Icons.visibility_rounded,
+                                    size: 18,
+                                    color: _revenueLockEnabled ? const Color(0xFF7C3AED) : const Color(0xFF059669),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      _revenueLockEnabled
+                                          ? 'Kunci Aktif: Total kas masuk, omzet, pengeluaran, laba bersih & total belanja pelanggan akan disembunyikan (Rp ••••••) untuk kasir sampai dibuka dengan password Admin.'
+                                          : 'Kunci Nonaktif: Semua total nominal, omzet, pengeluaran & laporan keuangan langsung terlihat terbuka tanpa perlu membuka kunci password.',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        height: 1.4,
+                                        color: _revenueLockEnabled ? const Color(0xFF5B21B6) : const Color(0xFF065F46),
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+
+                      // 3. Hardware & Dryer Management Link
                       Container(
                         decoration: BoxDecoration(
                           color: Colors.white,

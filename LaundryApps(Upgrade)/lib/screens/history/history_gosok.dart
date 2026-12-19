@@ -9,6 +9,8 @@ import '../../utils/currency_format.dart';
 import '../../services/machine_status_service.dart';
 import '../../utils/style_constants.dart';
 import '../../utils/revenue_lock_manager.dart';
+import '../../utils/receipt_payment_helper.dart';
+import '../orders/receipt_screen.dart';
 
 class HistoryGosokPage extends StatefulWidget {
   @override
@@ -134,6 +136,7 @@ class _HistoryGosokPageState extends State<HistoryGosokPage> {
     final sisaTagihan = order.totalAmount - order.paidAmount;
     final controller = TextEditingController(text: sisaTagihan.toString());
     String selectedMethod = 'cash';
+    bool isSaving = false;
 
     showDialog(
       context: context,
@@ -155,12 +158,37 @@ class _HistoryGosokPageState extends State<HistoryGosokPage> {
               TextField(
                 controller: controller,
                 keyboardType: TextInputType.number,
+                onChanged: (_) => setStateDialog(() {}),
                 decoration: const InputDecoration(
                   labelText: 'Nominal Bayar Pelunasan (Rp)',
                   border: OutlineInputBorder(),
                   prefixText: 'Rp ',
                 ),
               ),
+              if (selectedMethod == 'cash') ...[
+                const SizedBox(height: 8),
+                Builder(
+                  builder: (_) {
+                    final inputAmount = int.tryParse(controller.text) ?? 0;
+                    final kembalian = inputAmount > sisaTagihan ? (inputAmount - sisaTagihan) : 0;
+                    return Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFECFDF5),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0xFFA7F3D0)),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('Uang Kembalian:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF047857))),
+                          Text(formatRp(kembalian), style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w900, color: Color(0xFF047857))),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ],
               const SizedBox(height: 16),
               const Text('Metode Pembayaran:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
               const SizedBox(height: 8),
@@ -186,36 +214,40 @@ class _HistoryGosokPageState extends State<HistoryGosokPage> {
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Batal')),
             ElevatedButton(
-              onPressed: () async {
-                final inputAmount = int.tryParse(controller.text) ?? 0;
-                if (inputAmount <= 0) {
-                  ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Nominal bayar tidak valid.')));
-                  return;
-                }
+              onPressed: isSaving
+                  ? null
+                  : () async {
+                      final inputAmount = int.tryParse(controller.text) ?? 0;
+                      if (inputAmount <= 0) {
+                        ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Nominal bayar tidak valid.')));
+                        return;
+                      }
+                      isSaving = true;
+                      setStateDialog(() {});
+                      try {
+                        final updated = ReceiptPaymentHelper.resolveSettlementOrder(
+                          order: order,
+                          inputAmount: inputAmount,
+                          selectedMethod: selectedMethod,
+                        );
+                        final isFullyPaid = updated.isPaid;
 
-                final totalNewPaid = order.paidAmount + inputAmount;
-                final isFullyPaid = totalNewPaid >= order.totalAmount;
+                        await _databaseHelper.updateOrder(updated);
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        _loadOrders();
 
-                final updated = order.copyWith(
-                  isPaid: isFullyPaid,
-                  paidAmount: isFullyPaid ? order.totalAmount : totalNewPaid,
-                  paymentMethod: selectedMethod,
-                  paymentTimestamp: DateTime.now(),
-                );
-
-                await _databaseHelper.updateOrder(updated);
-                Navigator.pop(ctx);
-                _loadOrders();
-
-                if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(isFullyPaid ? 'Pembayaran Lunas berhasil dicatat.' : 'Cicilan masuk berhasil dicatat.'),
-                      backgroundColor: Colors.green,
-                    ),
-                  );
-                }
-              },
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(isFullyPaid ? 'Pembayaran Lunas berhasil dicatat.' : 'Cicilan masuk berhasil dicatat.'),
+                              backgroundColor: Colors.green,
+                            ),
+                          );
+                        }
+                      } finally {
+                        isSaving = false;
+                      }
+                    },
               child: const Text('Simpan'),
             ),
           ],
@@ -271,34 +303,71 @@ class _HistoryGosokPageState extends State<HistoryGosokPage> {
               const Divider(height: 1),
               const SizedBox(height: 16),
 
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text('Total Biaya:', style: TextStyle(fontWeight: FontWeight.bold)),
-                  Text(formatRp(order.totalAmount), style: const TextStyle(fontWeight: FontWeight.bold)),
-                ],
+              Builder(
+                builder: (_) {
+                  final summary = ReceiptPaymentHelper.fromOrder(order);
+                  return Column(
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('${ReceiptPaymentHelper.labelTotalTagihan}:', style: TextStyle(fontWeight: FontWeight.bold)),
+                          Text(formatRp(summary.totalTagihan), style: const TextStyle(fontWeight: FontWeight.bold)),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('${ReceiptPaymentHelper.labelUangBayar}:', style: TextStyle(color: Colors.green, fontWeight: FontWeight.bold)),
+                          Text(formatRp(summary.uangBayar), style: const TextStyle(color: Colors.green, fontWeight: FontWeight.bold)),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('${ReceiptPaymentHelper.labelUangKembalian}:', style: TextStyle(color: Color(0xFFD97706), fontWeight: FontWeight.bold)),
+                          Text(formatRp(summary.uangKembalian), style: const TextStyle(color: Color(0xFFD97706), fontWeight: FontWeight.bold)),
+                        ],
+                      ),
+                      if (summary.sisaTagihan > 0) ...[
+                        const SizedBox(height: 4),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('Kekurangan Bayar:', style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold)),
+                            Text(formatRp(summary.sisaTagihan), style: const TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold)),
+                          ],
+                        ),
+                      ],
+                    ],
+                  );
+                },
               ),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text('Jumlah Dibayar:', style: TextStyle(color: Colors.green, fontWeight: FontWeight.bold)),
-                  Text(formatRp(order.paidAmount), style: const TextStyle(color: Colors.green, fontWeight: FontWeight.bold)),
-                ],
-              ),
-              if (!order.isPaid) ...[
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Text('Kekurangan Bayar:', style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold)),
-                    Text(formatRp(order.totalAmount - order.paidAmount), style: const TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold)),
-                  ],
-                ),
-              ],
             ],
           ),
         ),
         actionsPadding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
         actions: [
+          OutlinedButton.icon(
+            onPressed: () {
+              Navigator.pop(ctx);
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => ReceiptScreen(
+                    order: order,
+                    isPaid: order.isPaid,
+                    paymentMethod: order.paymentMethod,
+                    paidAmount: order.paidAmount,
+                    autoPrint: false,
+                  ),
+                ),
+              );
+            },
+            icon: const Icon(Icons.receipt_long_rounded, size: 16),
+            label: const Text('Buka & Cetak Nota'),
+          ),
           if (order.status.toLowerCase() != 'selesai')
             ElevatedButton.icon(
               onPressed: () async {

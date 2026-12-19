@@ -42,6 +42,7 @@ class BackendServicesManager {
 
     // 3. Known workspace path
     dirs.add('C:\\Work\\project laundry\\laundry');
+    dirs.add('C:\\Work\\project laundry\\laundry\\dist');
 
     // Remove duplicates and non-existent directories
     final uniqueDirs = <String>{};
@@ -122,71 +123,75 @@ class BackendServicesManager {
     final candidateDirs = _getCandidateDirectories();
     debugPrint('[ServicesManager] Candidate search dirs: $candidateDirs');
 
-    // 1. Start Python server if not already responding
+    // 1. Start Rust backend server (main.exe) if not already responding
     final pythonAlreadyReady = await isPythonReady(timeout: const Duration(seconds: 2));
     if (!pythonAlreadyReady) {
-      File? pythonExe;
-      File? pythonScript;
-      String pythonWorkingDir = candidateDirs.isNotEmpty ? candidateDirs.first : Directory.current.path;
+      File? backendExe;
+      File? legacyScript;
+      String backendWorkingDir = candidateDirs.isNotEmpty ? candidateDirs.first : Directory.current.path;
 
       for (final dir in candidateDirs) {
         final exe = File('$dir\\main.exe');
-        if (exe.existsSync() && pythonExe == null) {
-          pythonExe = exe;
-          pythonWorkingDir = dir;
+        if (exe.existsSync() && backendExe == null) {
+          backendExe = exe;
+          backendWorkingDir = dir;
+        }
+        final distExe = File('$dir\\dist\\main.exe');
+        if (distExe.existsSync() && backendExe == null) {
+          backendExe = distExe;
+          backendWorkingDir = dir;
         }
         final script = File('$dir\\main.py');
-        if (script.existsSync() && pythonScript == null) {
-          pythonScript = script;
-          if (pythonExe == null) pythonWorkingDir = dir;
+        if (script.existsSync() && legacyScript == null) {
+          legacyScript = script;
+          if (backendExe == null) backendWorkingDir = dir;
         }
       }
 
       try {
         if (_pythonProcess == null) {
-          if (pythonExe != null) {
-            debugPrint('[ServicesManager] Starting compiled Python server: ${pythonExe.path} (cwd: $pythonWorkingDir)...');
+          if (backendExe != null) {
+            debugPrint('[ServicesManager] Starting Rust backend server: ${backendExe.path} (cwd: $backendWorkingDir)...');
             try {
               _pythonProcess = await Process.start(
-                pythonExe.path,
+                backendExe.path,
                 ['--parent-pid', '$parentPid'],
-                workingDirectory: pythonWorkingDir,
-                environment: {'PYTHONUNBUFFERED': '1'},
+                workingDirectory: backendWorkingDir,
               );
             } catch (exeError) {
-              debugPrint('[ServicesManager] Failed to launch main.exe: $exeError. Falling back to python script...');
+              debugPrint('[ServicesManager] Failed to launch main.exe: $exeError');
             }
           }
 
-          if (_pythonProcess == null && pythonScript != null) {
-            debugPrint('[ServicesManager] Starting Python script: ${pythonScript.path} (cwd: $pythonWorkingDir)...');
+          if (_pythonProcess == null && legacyScript != null) {
+            debugPrint('[ServicesManager] Fallback starting script: ${legacyScript.path} (cwd: $backendWorkingDir)...');
             _pythonProcess = await Process.start(
               'python',
-              ['-u', pythonScript.path, '--parent-pid', '$parentPid'],
-              workingDirectory: pythonWorkingDir,
+              ['-u', legacyScript.path, '--parent-pid', '$parentPid'],
+              workingDirectory: backendWorkingDir,
             );
           }
 
           _pythonProcess?.exitCode.then((code) {
-            debugPrint('[ServicesManager] Python backend process terminated with exit code: $code');
+            debugPrint('[ServicesManager] Backend process terminated with exit code: $code');
             _pythonProcess = null;
           });
 
           if (_pythonProcess != null) {
             _pythonProcess!.stdout.transform(const SystemEncoding().decoder).listen((data) {
-              debugPrint('[Python STDOUT] ${data.trim()}');
+              debugPrint('[Backend STDOUT] ${data.trim()}');
             });
             _pythonProcess!.stderr.transform(const SystemEncoding().decoder).listen((data) {
-              debugPrint('[Python STDERR] ${data.trim()}');
+              debugPrint('[Backend STDERR] ${data.trim()}');
             });
-            debugPrint('[ServicesManager] Python server process spawned.');
+            debugPrint('[ServicesManager] Backend server process spawned.');
           }
         }
       } catch (e) {
-        debugPrint('[ServicesManager] Error starting Python server: $e');
+        debugPrint('[ServicesManager] Error starting backend server: $e');
       }
     } else {
-      debugPrint('[ServicesManager] Python server is already active on port 5001.');
+      debugPrint('[ServicesManager] Backend server is already active on port 5001.');
     }
 
     // 2. Start Node.js WhatsApp microservice if not already responding
@@ -262,21 +267,50 @@ class BackendServicesManager {
     startWatchdog();
   }
 
+  Future<void> _terminateProcessTree(Process proc, String label) async {
+    final procPid = proc.pid;
+    if (Platform.isWindows && procPid > 0) {
+      try {
+        await Process.run(
+          'taskkill.exe',
+          ['/PID', '$procPid', '/T', '/F'],
+          runInShell: false,
+        ).timeout(const Duration(seconds: 3));
+        debugPrint('[ServicesManager] $label process tree (PID $procPid) terminated.');
+        return;
+      } catch (_) {}
+    }
+    try {
+      proc.kill();
+      debugPrint('[ServicesManager] $label process killed.');
+    } catch (_) {}
+  }
+
   Future<void> stopServices() async {
     debugPrint('[ServicesManager] Stopping background child services...');
     _watchdogTimer?.cancel();
     _watchdogTimer = null;
 
+    // Ask Node.js WA service to close its Chromium browser cleanly before tree-kill
+    if (_nodeProcess != null) {
+      try {
+        await http
+            .post(Uri.parse('http://127.0.0.1:3000/shutdown'))
+            .timeout(const Duration(milliseconds: 1500));
+        await _nodeProcess!.exitCode.timeout(const Duration(seconds: 2));
+      } catch (_) {}
+    }
+
     if (_pythonProcess != null) {
-      _pythonProcess!.kill();
+      final proc = _pythonProcess!;
       _pythonProcess = null;
-      debugPrint('[ServicesManager] Python process killed.');
+      await _terminateProcessTree(proc, 'Backend');
     }
 
     if (_nodeProcess != null) {
-      _nodeProcess!.kill();
+      final proc = _nodeProcess!;
       _nodeProcess = null;
-      debugPrint('[ServicesManager] Node process killed.');
+      await _terminateProcessTree(proc, 'Node WA');
     }
   }
 }

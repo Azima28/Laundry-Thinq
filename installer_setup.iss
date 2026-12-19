@@ -2,7 +2,7 @@
 ; Standard Windows Installer Generator
 
 #define MyAppName "Smart Laundry POS"
-#define MyAppVersion "2.7.4"
+#define MyAppVersion "2.7.5"
 #define MyAppPublisher "Smart Laundry Team"
 #define MyAppURL "https://smartlaundry.local"
 #define MyAppExeName "flutter_application_1.exe"
@@ -46,7 +46,7 @@ Source: "LaundryApps(Upgrade)\build\windows\x64\runner\Release\*"; DestDir: "{ap
 ; Python Backend Executable
 Source: "dist\main.exe"; DestDir: "{app}"; DestName: "main.exe"; Flags: ignoreversion
 ; WhatsApp Web Node.js Service (Clean code only: excludes non-runtime definitions & docs to maximize install speed)
-Source: "wa_service\*"; DestDir: "{app}\wa_service"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "node_modules\.cache\*,*.log,.wwebjs_auth\*,*.bak,*.d.ts,*.md,*.map,*.tsbuildinfo,*.tgz"
+Source: "wa_service\*"; DestDir: "{app}\wa_service"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "node_modules\.cache\*,*.log,.wwebjs_auth\*,*.bak,*.test.js,*.d.ts,*.md,*.map,*.tsbuildinfo,*.tgz"
 ; Configuration & Tuya Smartplug Defaults
 Source: "config.json"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
 Source: "smartplug_controller\*"; DestDir: "{app}\smartplug_controller"; Flags: ignoreversion recursesubdirs createallsubdirs onlyifdoesntexist

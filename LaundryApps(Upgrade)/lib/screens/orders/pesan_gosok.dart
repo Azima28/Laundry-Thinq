@@ -40,6 +40,7 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
   final TextEditingController _customerPhoneController = TextEditingController();
   final TextEditingController _searchProductController = TextEditingController();
   List<Customer> _allCustomers = [];
+  int? _selectedCustomerId;
 
   // Payment Studio State
   String _selectedPaymentTab = 'cash'; // 'cash', 'qris', 'tempo'
@@ -49,12 +50,17 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
   int _cashReceived = 0;
   int _dpAmount = 0;
 
-  // Midtrans QRIS Live State
+  // Midtrans QRIS Live State & Anti-Duplication Mutexes
   String? _qrisUrl;
   String? _qrisId;
   String? _lastQrisStatus;
   String? _qrisError;
   bool _isGeneratingQris = false;
+  bool _isPollingQrisInFlight = false;
+  bool _qrisCheckoutHandled = false;
+  bool _isManualCheckingQris = false;
+  bool _hasCompletedCheckout = false;
+  String? _activeClientOrderId;
   Timer? _qrisTimer;
   String _midtransServerKey = '';
 
@@ -176,6 +182,7 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
 
   void _onCustomerSelected(Customer customer) {
     setState(() {
+      _selectedCustomerId = customer.id;
       _customerNameController.text = customer.name;
       _customerPhoneController.text = customer.phone;
     });
@@ -183,6 +190,7 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
 
   void _clearCustomer() {
     setState(() {
+      _selectedCustomerId = null;
       _customerNameController.clear();
       _customerPhoneController.clear();
     });
@@ -322,6 +330,8 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
 
   // --- CUSTOMER PICKER MODAL ---
   Future<void> _showCustomerPicker() async {
+    await _loadCustomers();
+    if (!mounted) return;
     final searchController = TextEditingController();
     List<Customer> filtered = _allCustomers;
 
@@ -432,6 +442,10 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
     List<Customer> liveSuggestions = [];
     bool isExactDuplicate = false;
     String duplicateNameFound = '';
+    bool isPhoneDuplicate = false;
+    String duplicatePhoneOwner = '';
+    Customer? duplicatePhoneCustomer;
+    bool isSaving = false;
 
     final result = await showDialog<dynamic>(
       context: context,
@@ -604,15 +618,75 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                   TextField(
                     controller: phoneCtrl,
                     keyboardType: TextInputType.phone,
-                    decoration: StyleConstants.inputDecoration('Nomor WhatsApp *', Icons.phone_rounded, prefixText: '+62 '),
+                    decoration: StyleConstants.inputDecoration('Nomor WhatsApp *', Icons.phone_rounded, prefixText: '+62 ').copyWith(
+                      errorText: isPhoneDuplicate ? 'Nomor ini sudah terdaftar atas nama "$duplicatePhoneOwner"!' : null,
+                    ),
+                    onChanged: (val) {
+                      final formatted = DatabaseHelper.formatPhoneForStorage(val);
+                      final norm = DatabaseHelper.normalizePhone(formatted);
+                      setQuickState(() {
+                        if (norm.isEmpty) {
+                          isPhoneDuplicate = false;
+                          duplicatePhoneOwner = '';
+                          duplicatePhoneCustomer = null;
+                        } else {
+                          final matched = _allCustomers.where((c) => DatabaseHelper.normalizePhone(c.phone) == norm).toList();
+                          if (matched.isNotEmpty) {
+                            isPhoneDuplicate = true;
+                            duplicatePhoneOwner = matched.first.name;
+                            duplicatePhoneCustomer = matched.first;
+                          } else {
+                            isPhoneDuplicate = false;
+                            duplicatePhoneOwner = '';
+                            duplicatePhoneCustomer = null;
+                          }
+                        }
+                      });
+                    },
                   ),
+                  if (isPhoneDuplicate) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFEF2F2),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0xFFFECACA)),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.phone_locked_rounded, color: Color(0xFFDC2626), size: 18),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Nomor WhatsApp sudah dipakai "$duplicatePhoneOwner". Pilih profil tersebut jika pelanggan yang sama.',
+                              style: const TextStyle(fontSize: 11.5, color: Color(0xFF991B1B), height: 1.35),
+                            ),
+                          ),
+                          if (duplicatePhoneCustomer != null) ...[
+                            const SizedBox(width: 8),
+                            TextButton(
+                              onPressed: () => Navigator.pop(dialogCtx, duplicatePhoneCustomer),
+                              style: TextButton.styleFrom(
+                                backgroundColor: const Color(0xFF2563EB),
+                                foregroundColor: Colors.white,
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                minimumSize: Size.zero,
+                              ),
+                              child: const Text('Pilih', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(dialogCtx, null),
+              onPressed: isSaving ? null : () => Navigator.pop(dialogCtx, null),
               child: const Text('Batal', style: TextStyle(color: StyleConstants.textMuted)),
             ),
             ElevatedButton(
@@ -622,24 +696,49 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                 elevation: 0,
               ),
-              onPressed: () async {
-                final trimmedName = nameCtrl.text.trim();
-                if (trimmedName.isEmpty) {
-                  return;
-                }
+              onPressed: isSaving
+                  ? null
+                  : () async {
+                      final trimmedName = nameCtrl.text.trim();
+                      if (trimmedName.isEmpty) {
+                        return;
+                      }
 
-                // Cek duplikasi nama pelanggan (case-insensitive)
-                final isDuplicate = await _databaseHelper.checkIfCustomerNameExists(trimmedName);
-                if (isDuplicate) {
-                  setQuickState(() {
-                    isExactDuplicate = true;
-                    duplicateNameFound = trimmedName;
-                  });
-                  return;
-                }
+                      setQuickState(() => isSaving = true);
 
-                Navigator.pop(dialogCtx, true);
-              },
+                      // Cek duplikasi nama pelanggan (case-insensitive)
+                      final isDuplicate = await _databaseHelper.checkIfCustomerNameExists(trimmedName);
+                      if (!ctx.mounted) return;
+                      if (isDuplicate) {
+                        setQuickState(() {
+                          isSaving = false;
+                          isExactDuplicate = true;
+                          duplicateNameFound = trimmedName;
+                        });
+                        return;
+                      }
+
+                      // Cek duplikasi nomor HP pelanggan (anti-collision)
+                      final candidatePhone = DatabaseHelper.formatPhoneForStorage(phoneCtrl.text);
+                      if (DatabaseHelper.normalizePhone(candidatePhone).isNotEmpty) {
+                        final existingOwner = await _databaseHelper.getCustomerByPhone(candidatePhone);
+                        if (!ctx.mounted) return;
+                        if (existingOwner != null) {
+                          final ownerCust = Customer.fromMap(existingOwner);
+                          setQuickState(() {
+                            isSaving = false;
+                            isPhoneDuplicate = true;
+                            duplicatePhoneOwner = ownerCust.name;
+                            duplicatePhoneCustomer = ownerCust;
+                          });
+                          return;
+                        }
+                      }
+
+                      if (dialogCtx.mounted) {
+                        Navigator.pop(dialogCtx, true);
+                      }
+                    },
               child: const Text('Simpan Data Baru', style: TextStyle(fontWeight: FontWeight.bold)),
             ),
           ],
@@ -653,11 +752,7 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
     }
 
     if (result == true) {
-      String phone = phoneCtrl.text.trim();
-      if (phone.isNotEmpty) {
-        if (phone.startsWith('0')) phone = phone.substring(1);
-        phone = '+62$phone';
-      }
+      final phone = DatabaseHelper.formatPhoneForStorage(phoneCtrl.text);
       final newCust = Customer(
         name: nameCtrl.text.trim(),
         phone: phone,
@@ -674,6 +769,7 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
   // INTEGRATED DIRECT CHECKOUT & PAYMENT ENGINE
   // =========================================================
   Future<void> _processAllInOneCheckout() async {
+    if (_isSubmitting || _hasCompletedCheckout) return;
     final total = _calculateTotal();
     final totalWeight = _calculateTotalWeight();
 
@@ -727,6 +823,8 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
       paymentMethodName = 'QRIS Dinamis';
     }
 
+    _qrisTimer?.cancel();
+    _isSubmitting = true;
     setState(() => _isSubmitting = true);
 
     try {
@@ -737,9 +835,10 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
           .where((it) => (_weights[it.id ?? 0] ?? 0.0) > 0)
           .map((it) {
             final w = _weights[it.id ?? 0] ?? 0.0;
+            final wLabel = w == w.roundToDouble() ? '${w.round()} kg' : '${w.toStringAsFixed(1)} kg';
             return OrderItem(
-              itemName: it.nama,
-              quantity: w.ceil(),
+              itemName: '${it.nama} ($wLabel)',
+              quantity: 1,
               price: (it.harga * w).round(),
               note: _notes[it.id ?? 0] ?? '',
               machineType: 'gosok',
@@ -748,7 +847,15 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
           })
           .toList();
 
+      final int effectiveCashReceived = _selectedPaymentTab == 'cash'
+          ? _cashReceived
+          : (_selectedPaymentTab == 'tempo' && _tempoSubMode == 'dp' ? _dpAmount : 0);
+      final int effectiveChange = (_selectedPaymentTab == 'cash' && _cashReceived >= total)
+          ? (_cashReceived - total)
+          : 0;
+
       final order = Order(
+        customerId: _selectedCustomerId,
         customerName: _customerNameController.text.trim(),
         customerPhone: _customerPhoneController.text.trim(),
         orderDate: DateTime.now(),
@@ -757,15 +864,23 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
         totalAmount: total,
         paidAmount: paidAmount,
         paymentMethod: paymentMethodName,
+        cashReceived: effectiveCashReceived,
+        changeAmount: effectiveChange,
         items: orderItems,
         userId: userId ?? 1,
-        qrisUrl: _qrisUrl,
-        qrisId: _qrisId,
+        qrisUrl: _selectedPaymentTab == 'qris' ? _qrisUrl : null,
+        qrisId: _selectedPaymentTab == 'qris' ? _qrisId : null,
+        qrisStatus: _selectedPaymentTab == 'qris' ? 'settlement' : 'pending',
         paymentTimestamp: DateTime.now(),
+        clientOrderId: _activeClientOrderId ??=
+            'gosok-${DateTime.now().microsecondsSinceEpoch}-${userId ?? 1}-$total',
       );
 
       final orderId = await _databaseHelper.insertOrder(order);
-      final finalOrder = order.copyWith(id: orderId);
+      _hasCompletedCheckout = true;
+      _qrisCheckoutHandled = true;
+      _qrisTimer?.cancel();
+      final finalOrder = (await _databaseHelper.getOrder(orderId)) ?? order.copyWith(id: orderId);
 
       // Send WhatsApp Receipt if option enabled
       if (_shouldSendWa) {
@@ -786,18 +901,22 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
         );
       }
     } catch (e) {
-      if (mounted) {
+      if (!_hasCompletedCheckout && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Gagal memproses transaksi: $e'), backgroundColor: StyleConstants.dangerColor),
         );
       }
     } finally {
-      if (mounted) setState(() => _isSubmitting = false);
+      if (!_hasCompletedCheckout) {
+        _isSubmitting = false;
+        if (mounted) setState(() => _isSubmitting = false);
+      }
     }
   }
 
   // --- QRIS LIVE GENERATOR ---
   Future<void> _generateQrisBarcode() async {
+    if (_isGeneratingQris || _isSubmitting || _hasCompletedCheckout) return;
     final total = _calculateTotal();
     if (total <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -839,6 +958,8 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
         return;
       }
 
+      _qrisCheckoutHandled = false;
+      _isPollingQrisInFlight = false;
       setState(() {
         _qrisUrl = qrisData.toString();
         _qrisId = orderId;
@@ -860,6 +981,7 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
   }
 
   Future<void> _saveOrderAsDeferredQris() async {
+    if (_isSubmitting || _hasCompletedCheckout || _qrisCheckoutHandled) return;
     final total = _calculateTotal();
     final totalWeight = _calculateTotalWeight();
 
@@ -870,6 +992,9 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
       return;
     }
 
+    _qrisTimer?.cancel();
+    _qrisCheckoutHandled = true;
+    _isSubmitting = true;
     setState(() => _isSubmitting = true);
 
     try {
@@ -880,9 +1005,10 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
           .where((it) => (_weights[it.id ?? 0] ?? 0.0) > 0)
           .map((it) {
             final w = _weights[it.id ?? 0] ?? 0.0;
+            final wLabel = w == w.roundToDouble() ? '${w.round()} kg' : '${w.toStringAsFixed(1)} kg';
             return OrderItem(
-              itemName: it.nama,
-              quantity: w.ceil(),
+              itemName: '${it.nama} ($wLabel)',
+              quantity: 1,
               price: (it.harga * w).round(),
               note: _notes[it.id ?? 0] ?? '',
               machineType: 'gosok',
@@ -894,6 +1020,7 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
       final now = DateTime.now();
 
       final order = Order(
+        customerId: _selectedCustomerId,
         customerName: _customerNameController.text.trim(),
         customerPhone: _customerPhoneController.text.trim(),
         orderDate: now,
@@ -909,24 +1036,30 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
         qrisCreatedAt: now,
         qrisStatus: 'pending',
         paymentTimestamp: null,
+        clientOrderId: _activeClientOrderId ??=
+            'gosok-def-${DateTime.now().microsecondsSinceEpoch}-${userId ?? 1}-$total',
       );
 
       final orderId = await _databaseHelper.insertOrder(order);
-      final finalOrder = order.copyWith(id: orderId);
+      final finalOrder = (await _databaseHelper.getOrder(orderId)) ?? order.copyWith(id: orderId);
 
       // Send WhatsApp Receipt indicating pending QRIS
       _sendWaReceipt(finalOrder, 'QRIS Dinamis (Tertunda)', 0);
-
-      _qrisTimer?.cancel();
 
       Globals.showSuccessSnackBar(
         'Nota #${finalOrder.id} (${finalOrder.customerName}) disimpan sebagai QRIS Tertunda. Sistem akan otomatis memverifikasi pembayaran di latar belakang.',
       );
 
+      _qrisUrl = null;
+      _qrisId = null;
+      _activeClientOrderId = null;
+      _qrisCheckoutHandled = false;
       _clearCart();
     } catch (e) {
+      _qrisCheckoutHandled = false;
       Globals.showWarningSnackBar('Gagal memproses transaksi: $e');
     } finally {
+      _isSubmitting = false;
       if (mounted) setState(() => _isSubmitting = false);
     }
   }
@@ -999,6 +1132,11 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                           onPressed: () {
                             _qrisTimer?.cancel();
                             localTicker?.cancel();
+                            setState(() {
+                              _qrisId = null;
+                              _qrisUrl = null;
+                              _lastQrisStatus = null;
+                            });
                             Navigator.pop(ctx);
                           },
                         ),
@@ -1122,11 +1260,14 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                         // Button: Tunda / Lewati (Simpan Belum Bayar)
                         Expanded(
                           child: ElevatedButton.icon(
-                            onPressed: () async {
-                              localTicker?.cancel();
-                              Navigator.pop(ctx);
-                              await _saveOrderAsDeferredQris();
-                            },
+                            onPressed: (_isSubmitting || _qrisCheckoutHandled || _isManualCheckingQris)
+                                ? null
+                                : () async {
+                                    _qrisTimer?.cancel();
+                                    localTicker?.cancel();
+                                    Navigator.pop(ctx);
+                                    await _saveOrderAsDeferredQris();
+                                  },
                             icon: const Icon(Icons.schedule_send_rounded, size: 16),
                             label: const Text(
                               'Tunda Bayar (Lewati)',
@@ -1146,28 +1287,40 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                         // Button: Cek Status Sekarang
                         Expanded(
                           child: OutlinedButton.icon(
-                            onPressed: () async {
-                              setDialogState(() => _lastQrisStatus = 'Memeriksa...');
-                              try {
-                                final status = await MidtransService.checkTransactionStatus(
-                                  orderId,
-                                  overrideServerKey: _midtransServerKey,
-                                );
-                                final st = status['transaction_status']?.toString();
-                                setDialogState(() => _lastQrisStatus = st);
+                            onPressed: (_isManualCheckingQris || _isSubmitting || _qrisCheckoutHandled)
+                                ? null
+                                : () async {
+                                    _isManualCheckingQris = true;
+                                    if (dialogContext.mounted) {
+                                      setDialogState(() => _lastQrisStatus = 'Memeriksa...');
+                                    }
+                                    try {
+                                      final status = await MidtransService.checkTransactionStatus(
+                                        orderId,
+                                        overrideServerKey: _midtransServerKey,
+                                      );
+                                      if (!mounted || !dialogContext.mounted || _qrisCheckoutHandled || _qrisId != orderId) {
+                                        return;
+                                      }
+                                      final st = status['transaction_status']?.toString();
+                                      setDialogState(() => _lastQrisStatus = st);
 
-                                if (st == 'settlement' || st == 'capture') {
-                                  _qrisTimer?.cancel();
-                                  localTicker?.cancel();
-                                  Navigator.pop(ctx);
-                                  _processAllInOneCheckout();
-                                } else {
-                                  Globals.showWarningSnackBar('Status transaksi: ${st ?? "Belum ada pembayaran"}');
-                                }
-                              } catch (e) {
-                                Globals.showWarningSnackBar('Gagal memeriksa status: $e');
-                              }
-                            },
+                                      if (st == 'settlement' || st == 'capture') {
+                                        _qrisCheckoutHandled = true;
+                                        _qrisTimer?.cancel();
+                                        localTicker?.cancel();
+                                        Navigator.pop(ctx);
+                                        _processAllInOneCheckout();
+                                      } else {
+                                        Globals.showWarningSnackBar('Status transaksi: ${st ?? "Belum ada pembayaran"}');
+                                      }
+                                    } catch (e) {
+                                      Globals.showWarningSnackBar('Gagal memeriksa status: $e');
+                                    } finally {
+                                      _isManualCheckingQris = false;
+                                      if (dialogContext.mounted) setDialogState(() {});
+                                    }
+                                  },
                             icon: const Icon(Icons.refresh_rounded, size: 16, color: Color(0xFF7C3AED)),
                             label: const Text(
                               'Cek Status',
@@ -1197,23 +1350,48 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
   void _startQrisPolling(String orderId) {
     _qrisTimer?.cancel();
     _qrisTimer = Timer.periodic(const Duration(seconds: 3), (timer) async {
+      if (!timer.isActive ||
+          _isPollingQrisInFlight ||
+          _isManualCheckingQris ||
+          _qrisCheckoutHandled ||
+          _isSubmitting ||
+          _hasCompletedCheckout ||
+          _selectedPaymentTab != 'qris' ||
+          _qrisId != orderId) {
+        return;
+      }
+      _isPollingQrisInFlight = true;
       try {
         final status = await MidtransService.checkTransactionStatus(
           orderId,
           overrideServerKey: _midtransServerKey,
         );
 
+        if (!mounted ||
+            !timer.isActive ||
+            _qrisCheckoutHandled ||
+            _isSubmitting ||
+            _hasCompletedCheckout ||
+            _selectedPaymentTab != 'qris' ||
+            _qrisId != orderId) {
+          return;
+        }
+
         final st = status['transaction_status']?.toString();
-        if (mounted) setState(() => _lastQrisStatus = st);
+        setState(() => _lastQrisStatus = st);
 
         if (st == 'settlement' || st == 'capture') {
+          _qrisCheckoutHandled = true;
           _qrisTimer?.cancel();
           if (Navigator.canPop(context)) {
             Navigator.pop(context); // Close QRIS modal if open
           }
           _processAllInOneCheckout();
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        _isPollingQrisInFlight = false;
+      }
     });
   }
 
@@ -1241,6 +1419,8 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
       totalAmount: finalOrder.totalAmount,
       paidAmount: paidAmount,
       isPaid: finalOrder.isPaid,
+      cashReceived: finalOrder.cashReceived,
+      changeAmount: finalOrder.changeAmount,
     );
 
     try {
@@ -1322,20 +1502,26 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                                             child: const Icon(Icons.iron_rounded, size: 16, color: Color(0xFFF97316)),
                                           ),
                                           const SizedBox(width: 10),
-                                          const Column(
-                                            crossAxisAlignment: CrossAxisAlignment.start,
-                                            children: [
-                                              Text(
-                                                'Katalog Tarif Gosok & Setrika Uap',
-                                                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: StyleConstants.textHeading),
-                                              ),
-                                              Text(
-                                                'Pilih variasi tarif setrika untuk ditambahkan ke nota',
-                                                style: TextStyle(fontSize: 10.5, color: StyleConstants.textMuted),
-                                              ),
-                                            ],
+                                          const Expanded(
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  'Katalog Tarif Gosok & Setrika Uap',
+                                                  maxLines: 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: StyleConstants.textHeading),
+                                                ),
+                                                Text(
+                                                  'Pilih variasi tarif setrika untuk ditambahkan ke nota',
+                                                  maxLines: 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(fontSize: 10.5, color: StyleConstants.textMuted),
+                                                ),
+                                              ],
+                                            ),
                                           ),
-                                          const Spacer(),
+                                          const SizedBox(width: 8),
                                           Container(
                                             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                                             decoration: BoxDecoration(
@@ -1631,14 +1817,21 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      formatRp(item.harga),
-                      style: StyleConstants.tabularNumbers(
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w900,
-                        color: isSelected ? accentColor : StyleConstants.textHeading,
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          formatRp(item.harga),
+                          style: StyleConstants.tabularNumbers(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w900,
+                            color: isSelected ? accentColor : StyleConstants.textHeading,
+                          ),
+                        ),
                       ),
                     ),
+                    const SizedBox(width: 4),
 
                     // Counter Stepper (- Kg +)
                     Container(
@@ -2007,7 +2200,7 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
             ),
             const SizedBox(height: 10),
 
-            // Kembalian Banner
+            // Ringkasan Uang Bayar & Uang Kembalian Banner
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               decoration: BoxDecoration(
@@ -2015,34 +2208,56 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                 borderRadius: BorderRadius.circular(8),
                 border: Border.all(color: (change >= 0) ? const Color(0xFFA7F3D0) : const Color(0xFFFDE68A)),
               ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              child: Column(
                 children: [
                   Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Icon(
-                        (change >= 0) ? Icons.price_check_rounded : Icons.warning_amber_rounded,
-                        size: 20,
-                        color: (change >= 0) ? StyleConstants.successColor : StyleConstants.warningColor,
+                      const Text(
+                        'UANG BAYAR:',
+                        style: TextStyle(fontWeight: FontWeight.w700, fontSize: 11, color: Color(0xFF475569)),
                       ),
-                      const SizedBox(width: 8),
                       Text(
-                        (change >= 0) ? 'KEMBALIAN TUNAI:' : 'UANG KURANG:',
-                        style: TextStyle(
+                        formatRp(_cashReceived),
+                        style: StyleConstants.tabularNumbers(
+                          fontSize: 13,
                           fontWeight: FontWeight.w800,
-                          fontSize: 11,
-                          color: (change >= 0) ? const Color(0xFF047857) : const Color(0xFFB45309),
+                          color: StyleConstants.textHeading,
                         ),
                       ),
                     ],
                   ),
-                  Text(
-                    formatRp((change >= 0) ? change : change.abs()),
-                    style: StyleConstants.tabularNumbers(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w900,
-                      color: (change >= 0) ? const Color(0xFF047857) : const Color(0xFFB45309),
-                    ),
+                  const SizedBox(height: 5),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            (change >= 0) ? Icons.price_check_rounded : Icons.warning_amber_rounded,
+                            size: 18,
+                            color: (change >= 0) ? StyleConstants.successColor : StyleConstants.warningColor,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            (change >= 0) ? 'UANG KEMBALIAN:' : 'UANG KURANG:',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 11,
+                              color: (change >= 0) ? const Color(0xFF047857) : const Color(0xFFB45309),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Text(
+                        formatRp((change >= 0) ? change : change.abs()),
+                        style: StyleConstants.tabularNumbers(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w900,
+                          color: (change >= 0) ? const Color(0xFF047857) : const Color(0xFFB45309),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -2065,15 +2280,19 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                       children: [
                         const Icon(Icons.check_circle_rounded, size: 18),
                         const SizedBox(width: 8),
-                        Text(
-                          total == 0
-                              ? 'SELESAIKAN ORDER (RP 0)'
-                              : (_shouldPrintReceipt
-                                  ? 'BAYAR LUNAS & CETAK STRUK (ENTER)'
-                                  : (_shouldSendWa
-                                      ? 'BAYAR LUNAS & KIRIM WA (ENTER)'
-                                      : 'BAYAR LUNAS & SELESAIKAN (ENTER)')),
-                          style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 13, letterSpacing: 0.3),
+                        Flexible(
+                          child: Text(
+                            total == 0
+                                ? 'SELESAIKAN ORDER (RP 0)'
+                                : (_shouldPrintReceipt
+                                    ? 'BAYAR LUNAS & CETAK STRUK (ENTER)'
+                                    : (_shouldSendWa
+                                        ? 'BAYAR LUNAS & KIRIM WA (ENTER)'
+                                        : 'BAYAR LUNAS & SELESAIKAN (ENTER)')),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 13, letterSpacing: 0.3),
+                          ),
                         ),
                       ],
                     ),
@@ -2188,9 +2407,13 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                 child: TextField(
                   controller: _dpController,
                   keyboardType: TextInputType.number,
+                  textInputAction: TextInputAction.done,
                   inputFormatters: [ThousandsSeparatorInputFormatter()],
                   style: StyleConstants.tabularNumbers(fontSize: 16, fontWeight: FontWeight.bold),
                   decoration: const InputDecoration(hintText: 'Nominal DP...', border: InputBorder.none),
+                  onSubmitted: (_) {
+                    if (isDpValid && !_isSubmitting) _processAllInOneCheckout();
+                  },
                 ),
               ),
               const SizedBox(height: 10),
@@ -2289,12 +2512,16 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                           children: [
                             Row(
                               children: [
-                                const Text(
-                                  'Cetak Struk',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w800,
-                                    color: StyleConstants.textHeading,
+                                const Flexible(
+                                  child: Text(
+                                    'Cetak Struk',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w800,
+                                      color: StyleConstants.textHeading,
+                                    ),
                                   ),
                                 ),
                                 const SizedBox(width: 4),
@@ -2383,12 +2610,16 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
                           children: [
                             Row(
                               children: [
-                                const Text(
-                                  'Kirim WA',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w800,
-                                    color: StyleConstants.textHeading,
+                                const Flexible(
+                                  child: Text(
+                                    'Kirim WA',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w800,
+                                      color: StyleConstants.textHeading,
+                                    ),
                                   ),
                                 ),
                                 const SizedBox(width: 4),
@@ -2427,7 +2658,16 @@ class _PesanGosokPageState extends State<PesanGosokPage> {
   Widget _methodTab({required String key, required String label, required IconData icon, required Color color}) {
     final isSelected = _selectedPaymentTab == key;
     return InkWell(
-      onTap: () => setState(() => _selectedPaymentTab = key),
+      onTap: () {
+        if (_selectedPaymentTab == 'qris' && key != 'qris') {
+          _qrisTimer?.cancel();
+          _qrisId = null;
+          _qrisUrl = null;
+          _lastQrisStatus = null;
+          _qrisCheckoutHandled = false;
+        }
+        setState(() => _selectedPaymentTab = key);
+      },
       borderRadius: BorderRadius.circular(8),
       child: Container(
         padding: const EdgeInsets.symmetric(vertical: 8),

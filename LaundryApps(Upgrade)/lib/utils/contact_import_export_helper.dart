@@ -190,13 +190,13 @@ class ContactImportExportHelper {
         pc.name = 'Pelanggan $normPhone';
       }
 
-      // Check if phone or name matches existing database (prioritize name match)
+      // Check if phone or name matches existing database (prioritize normalized phone match to prevent phone collisions)
       Customer? match;
       final cleanNameKey = pc.name.trim().toLowerCase();
-      if (cleanNameKey.isNotEmpty && existingByCleanName.containsKey(cleanNameKey)) {
-        match = existingByCleanName[cleanNameKey];
-      } else if (normPhone.isNotEmpty && existingByNormalizedPhone.containsKey(normPhone)) {
+      if (normPhone.isNotEmpty && existingByNormalizedPhone.containsKey(normPhone)) {
         match = existingByNormalizedPhone[normPhone];
+      } else if (cleanNameKey.isNotEmpty && existingByCleanName.containsKey(cleanNameKey)) {
+        match = existingByCleanName[cleanNameKey];
       }
 
       if (match != null) {
@@ -608,9 +608,28 @@ class ContactImportExportHelper {
                   ? contact.address!.trim()
                   : existingCust.address;
 
+              // Prevent colliding with another customer's existing phone or name
+              final candidatePhone = normPhone.isNotEmpty ? normPhone : existingCust.phone;
+              if (DatabaseHelper.normalizePhone(candidatePhone).isNotEmpty) {
+                final phoneConflict = await _db.checkIfCustomerPhoneExists(candidatePhone, excludeId: existingCust.id);
+                if (phoneConflict) {
+                  skippedDuplicates++;
+                  logs.add('Dilewati (Nomor sudah dipakai pelanggan lain): $candidatePhone');
+                  continue;
+                }
+              }
+
+              String candidateName = cleanName.isNotEmpty ? cleanName : existingCust.name;
+              if (candidateName.toLowerCase() != existingCust.name.toLowerCase()) {
+                final nameConflict = await _db.checkIfCustomerNameExists(candidateName, excludeId: existingCust.id);
+                if (nameConflict) {
+                  candidateName = existingCust.name;
+                }
+              }
+
               final updatedCustomer = existingCust.copyWith(
-                name: cleanName.isNotEmpty ? cleanName : existingCust.name,
-                phone: normPhone.isNotEmpty ? normPhone : existingCust.phone,
+                name: candidateName,
+                phone: candidatePhone,
                 address: mergedAddress,
               );
 
@@ -622,13 +641,21 @@ class ContactImportExportHelper {
             skippedDuplicates++;
           }
         } else {
-          // Add brand new customer - double check name uniqueness
+          // Add brand new customer - double check BOTH name & phone uniqueness
           final cleanCustomerName = cleanName.isNotEmpty ? cleanName : 'Pelanggan $normPhone';
           final nameExists = await _db.checkIfCustomerNameExists(cleanCustomerName);
           if (nameExists) {
             skippedDuplicates++;
             logs.add('Dilewati (Nama sudah ada): $cleanCustomerName');
             continue;
+          }
+          if (DatabaseHelper.normalizePhone(normPhone).isNotEmpty) {
+            final phoneExists = await _db.checkIfCustomerPhoneExists(normPhone);
+            if (phoneExists) {
+              skippedDuplicates++;
+              logs.add('Dilewati (Nomor sudah terdaftar): $normPhone');
+              continue;
+            }
           }
 
           final newCustomer = Customer(

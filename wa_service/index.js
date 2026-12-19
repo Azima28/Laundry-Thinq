@@ -20,6 +20,35 @@ const QRCode = require('qrcode');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const { execFile } = require('child_process');
+let WWebLoadUtils = null;
+let WWebClientInfo = null;
+let WWebInterfaceController = null;
+try {
+    WWebLoadUtils = require('whatsapp-web.js/src/util/Injected/Utils').LoadUtils;
+    WWebClientInfo = require('whatsapp-web.js/src/structures/ClientInfo');
+    WWebInterfaceController = require('whatsapp-web.js/src/util/InterfaceController');
+} catch (_) {}
+
+process.on('unhandledRejection', (reason) => {
+    const msg = reason && reason.message ? reason.message : String(reason);
+    console.error('[WA] Unhandled promise rejection (caught safely):', msg);
+});
+
+const {
+    isFatalSessionReason,
+    isNetworkInitError,
+    isBrokenSessionInitError,
+    shouldCleanSessionBeforeUserOpen,
+    shouldRetryCleanQrOnUserOpen,
+    shouldAutoCloseOnInitError,
+    computeReconnectDelayMs,
+    shouldAutoReconnectTransient,
+    shouldAutoInitOnQr,
+    shouldAutoInitOnWatchdog,
+    classifyReadinessProbe,
+    shouldOpenGuiTriggerAction,
+} = require('./lifecycle_policy');
 
 // State for testing poll vote
 let latestVote = {
@@ -83,6 +112,7 @@ async function clearSessionData() {
     isInitializing = false;
     clientInfo = null;
     currentQR = null;
+    currentQRDataUrl = null;
     cdpSession = null;
     cdpWindowId = null;
 
@@ -106,28 +136,106 @@ async function clearSessionData() {
     } catch (_) {}
 }
 
+async function destroyClientSafely(logoutFirst = false) {
+    stopLoginPageWatcher();
+    stopReadySyncWatcher();
+    const activeClient = client;
+    client = null;
+    cdpSession = null;
+    cdpWindowId = null;
+    currentQRDataUrl = null;
+    if (!activeClient) return;
+
+    isIntentionalDestroy = true;
+    try {
+        if (logoutFirst && isReady) {
+            await Promise.race([
+                activeClient.logout().catch(() => {}),
+                new Promise((r) => setTimeout(r, 5000)),
+            ]);
+        }
+    } catch (_) {}
+    try {
+        await Promise.race([
+            activeClient.destroy().catch(() => {}),
+            new Promise((r) => setTimeout(r, 8000)),
+        ]);
+    } catch (_) {}
+    // Brief pause so Windows releases Chrome SingletonLock & IndexedDB file handles
+    await new Promise((r) => setTimeout(r, 600));
+    isIntentionalDestroy = false;
+}
+
+async function handleSessionExpired(reason, { clearFiles = true } = {}) {
+    if (isHandlingSessionExpiry) {
+        console.log(`[WA] Session expiry already being handled (ignoring duplicate: ${reason}).`);
+        return;
+    }
+    const shouldReopenCleanQr = shouldRetryCleanQrOnUserOpen({
+        isUserOpen: shouldShowWindowOnReady,
+        hasRetriedClean: didCleanRetryForOpenGui,
+        errOrReason: reason,
+    });
+    isHandlingSessionExpiry = true;
+    try {
+        console.log(`[WA] Session expired / logged out (${reason}). Cleaning up (reopenCleanQr=${shouldReopenCleanQr})...`);
+        stopLoginPageWatcher();
+        stopReadySyncWatcher();
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+        isReady = false;
+        isInitializing = false;
+        clientInfo = null;
+        currentQR = null;
+        currentQRDataUrl = null;
+        needsRelogin = true;
+        waState = 'needs_relogin';
+        lastDisconnectReason = String(reason || 'SESSION_EXPIRED');
+        lastInitError = null;
+        reconnectFailures = 0;
+
+        // Clear auth flag FIRST so watchdogs/senders stop attempting auto-launch immediately
+        markAuthenticated(false);
+        await destroyClientSafely(false);
+        if (clearFiles) {
+            await clearSessionData();
+        }
+        if (!shouldReopenCleanQr) {
+            console.log('[WA] Standby in needs_relogin mode. No automatic Chrome restart will occur until user clicks "Buka WhatsApp Web".');
+        }
+    } finally {
+        isHandlingSessionExpiry = false;
+    }
+
+    if (shouldReopenCleanQr) {
+        didCleanRetryForOpenGui = true;
+        console.log(`[WA] User opened WA with expired/broken session (${reason}). Opening fresh QR window and waiting for login...`);
+        await initializeClient({ showWindow: true, force: true, allowUnlimitedQr: true, isCleanRetry: true });
+    }
+}
+
 async function executeLogout() {
     console.log('[WA] Executing logout and session cleanup...');
     if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
     }
-    isIntentionalDestroy = true;
-    if (client) {
-        try {
-            if (isReady) {
-                await client.logout().catch(() => {});
-            }
-        } catch (_) {}
-        try {
-            await client.destroy().catch(() => {});
-        } catch (_) {}
-        client = null;
+    isDestroying = true;
+    try {
+        await destroyClientSafely(true);
+        await clearSessionData();
+        needsRelogin = true;
+        waState = 'needs_relogin';
+        lastDisconnectReason = 'MANUAL_LOGOUT';
+        lastInitError = null;
+        reconnectFailures = 0;
+        lastInitAttemptAt = 0;
+        return true;
+    } finally {
+        isDestroying = false;
     }
-    await clearSessionData();
-    isIntentionalDestroy = false;
-    reconnectFailures = 0;
-    return true;
 }
 
 // Track service start time to filter out stale/historical messages on relog
@@ -311,7 +419,7 @@ function loadConfig() {
 function fetchStatusCucian(phone, serviceType, callback) {
     const config = loadConfig();
     const port = config.api_port || 5001;
-    const url = `http://localhost:${port}/api/wa/chatbot/status-cucian?phone=${phone}&service_type=${serviceType}`;
+    const url = `http://127.0.0.1:${port}/api/wa/chatbot/status-cucian?phone=${phone}&service_type=${serviceType}`;
 
     http.get(url, (res) => {
         let data = '';
@@ -342,8 +450,8 @@ if (parentPidArg) {
                 process.kill(parentPid, 0);
             } catch (e) {
                 if (e.code === 'ESRCH') {
-                    console.log("[Watchdog] Proses induk tidak ditemukan/keluar. Mengakhiri Node...");
-                    process.exit(0);
+                    console.log("[Watchdog] Proses induk tidak ditemukan/keluar. Menutup browser WA & mengakhiri Node...");
+                    gracefulExit('PARENT_EXITED');
                 }
             }
         }, 2000);
@@ -359,7 +467,14 @@ const PORT = process.env.PORT || 3000;
 let isInitializing = false;
 let isReady = false;
 let isDestroying = false;
+let isHandlingSessionExpiry = false;
+let needsRelogin = false;
+let waState = 'idle'; // 'idle' | 'initializing' | 'qr_ready' | 'ready' | 'needs_relogin' | 'error'
+let lastDisconnectReason = null;
+let lastInitError = null;
+let lastInitAttemptAt = 0;
 let currentQR = null;
+let currentQRDataUrl = null;
 let clientInfo = null;
 let lastRequestTime = 0;
 
@@ -445,17 +560,18 @@ async function showWhatsAppWindow() {
     }
 }
 
-function createNewClient() {
-    console.log('[WA] Creating fresh WhatsApp Client instance...');
+function createNewClient({ allowUnlimitedQr = false } = {}) {
+    currentClientHasUnlimitedQr = Boolean(allowUnlimitedQr);
+    console.log(`[WA] Creating fresh WhatsApp Client instance (live WA Web + native browser UA, qrMaxRetries=${allowUnlimitedQr ? 0 : 5})...`);
     const newClient = new Client({
         authStrategy: new LocalAuth({
             dataPath: AUTH_DATA_PATH
         }),
-        qrMaxRetries: 0,
+        userAgent: false,
+        qrMaxRetries: allowUnlimitedQr ? 0 : 5,
         authTimeoutMs: 60000,
         webVersionCache: {
-            type: 'remote',
-            remotePath: 'https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/2.2412.54.html',
+            type: 'none',
         },
         puppeteer: {
             headless: false,
@@ -467,7 +583,7 @@ function createNewClient() {
                 '--disable-dev-shm-usage',
                 '--no-first-run',
                 '--window-size=1200,800',
-                '--app=https://web.whatsapp.com'
+                '--app=about:blank'
             ]
         }
     });
@@ -478,7 +594,7 @@ function createNewClient() {
 
 function bindClientEvents(c) {
     c.on('qr', onQrReceived);
-    c.on('ready', onClientReady);
+    c.on('ready', () => onClientReady(c));
     c.on('vote_update', handleVoteUpdate);
     c.on('message', handleIncomingMessage);
     c.on('message_create', handleMessageCreate);
@@ -489,15 +605,703 @@ function bindClientEvents(c) {
 
 let shouldShowWindowOnReady = false;
 let isIntentionalDestroy = false;
+let didCleanRetryForOpenGui = false;
+let currentClientHasUnlimitedQr = false;
+let loginPageWatchTimer = null;
+let loginPageWatchBusy = false;
+let loginInjectRetries = 0;
+let readySyncWatchTimer = null;
+let readySyncWatchBusy = false;
+let readyRecoveryInFlight = false;
+let readySyncTriggerAttempts = 0;
+let isShuttingDown = false;
 let reconnectTimer = null;
 let reconnectFailures = 0;
+
+function stopLoginPageWatcher() {
+    if (loginPageWatchTimer) {
+        clearInterval(loginPageWatchTimer);
+        loginPageWatchTimer = null;
+    }
+    loginPageWatchBusy = false;
+    loginInjectRetries = 0;
+}
+
+function stopReadySyncWatcher() {
+    if (readySyncWatchTimer) {
+        clearInterval(readySyncWatchTimer);
+        readySyncWatchTimer = null;
+    }
+    readySyncWatchBusy = false;
+    readySyncTriggerAttempts = 0;
+}
+
+async function gracefulExit(reason) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[WA Service] Graceful shutdown (${reason})...`);
+    try {
+        await Promise.race([
+            destroyClientSafely(false),
+            new Promise((r) => setTimeout(r, 5000)),
+        ]);
+    } catch (_) {}
+    process.exit(0);
+}
+
+/**
+ * Kills ONLY orphaned Chromium/Edge/Brave processes that still hold a lock on SmartLaundry's
+ * dedicated `wa_auth\session` userDataDir (never touches the user's personal browser windows).
+ */
+async function cleanupOrphanedSessionBrowsers(sessionDir) {
+    if (process.platform !== 'win32' || !sessionDir) return;
+    const normalizedDir = path.resolve(sessionDir);
+    if (!fs.existsSync(normalizedDir)) return;
+
+    const psScript = [
+        '$target = $env:SL_WA_SESSION_DIR;',
+        'if (-not $target) { exit 0 }',
+        '$tLow = $target.ToLowerInvariant();',
+        '$killed = 0;',
+        'Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {',
+        '  $_.Name -match "^(chrome|msedge|brave|chromium)\\.exe$" -and $_.CommandLine -and $_.CommandLine.ToLowerInvariant().Contains($tLow)',
+        '} | ForEach-Object {',
+        '  Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue;',
+        '  $killed++;',
+        '};',
+        'Write-Output $killed;',
+    ].join(' ');
+
+    const killedCount = await new Promise((resolve) => {
+        execFile(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+            {
+                timeout: 4500,
+                windowsHide: true,
+                env: { ...process.env, SL_WA_SESSION_DIR: normalizedDir },
+            },
+            (err, stdout) => {
+                if (err) return resolve(0);
+                const parsed = parseInt(String(stdout || '0').trim(), 10);
+                resolve(Number.isFinite(parsed) ? parsed : 0);
+            }
+        );
+    });
+
+    if (killedCount > 0) {
+        console.log(`[WA] Membersihkan ${killedCount} proses browser orphan yang mengunci profil sesi WA...`);
+        await new Promise((r) => setTimeout(r, 500));
+    }
+
+    for (const lockName of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+        const lockPath = path.join(normalizedDir, lockName);
+        try {
+            if (fs.existsSync(lockPath)) {
+                fs.unlinkSync(lockPath);
+            }
+        } catch (_) {}
+    }
+}
+
+async function probeClientReadiness(activeClient) {
+    if (!activeClient || !activeClient.pupBrowser || !activeClient.pupBrowser.isConnected() || !activeClient.pupPage || activeClient.pupPage.isClosed()) {
+        return {
+            alive: false,
+            url: '',
+            socketState: null,
+            hasSynced: false,
+            hasWWebJS: false,
+            hasOnSyncedFn: false,
+            hasPaneSide: false,
+            hasQrCanvas: false,
+            qrDataUrl: null,
+        };
+    }
+    try {
+        const res = await activeClient.pupPage.evaluate(() => {
+            const url = location.href || '';
+            let socketState = null;
+            let hasSynced = false;
+            try {
+                const m = window.require && window.require('WAWebSocketModel');
+                if (m && m.Socket) {
+                    socketState = m.Socket.state || null;
+                    hasSynced = Boolean(m.Socket.hasSynced);
+                }
+            } catch (_) {}
+
+            const hasWWebJS = typeof window.WWebJS !== 'undefined';
+            const hasOnSyncedFn = typeof window.onAppStateHasSyncedEvent === 'function';
+            const hasPaneSide = Boolean(
+                document.querySelector('#pane-side, [data-testid="chat-list"], [aria-label="Chat list"], [aria-label="Daftar chat"]')
+            );
+
+            let hasQrCanvas = false;
+            let qrDataUrl = null;
+            if (!hasPaneSide) {
+                const canvases = Array.from(document.querySelectorAll('canvas'));
+                const best = canvases.find((c) => c.width >= 100 && c.height >= 100) || null;
+                if (best) {
+                    hasQrCanvas = true;
+                    try { qrDataUrl = best.toDataURL('image/png'); } catch (_) {}
+                }
+            }
+
+            return {
+                url,
+                socketState,
+                hasSynced,
+                hasWWebJS,
+                hasOnSyncedFn,
+                hasPaneSide,
+                hasQrCanvas,
+                qrDataUrl,
+            };
+        });
+        return { alive: true, ...res };
+    } catch (_) {
+        return {
+            alive: false,
+            url: '',
+            socketState: null,
+            hasSynced: false,
+            hasWWebJS: false,
+            hasOnSyncedFn: false,
+            hasPaneSide: false,
+            hasQrCanvas: false,
+            qrDataUrl: null,
+        };
+    }
+}
+
+async function fallbackPromoteWWebJSReady(activeClient) {
+    if (!activeClient || client !== activeClient || !activeClient.pupPage || activeClient.pupPage.isClosed()) {
+        return false;
+    }
+
+    let hasWWebJS = await activeClient.pupPage.evaluate(() => typeof window.WWebJS !== 'undefined').catch(() => false);
+    if (!hasWWebJS && typeof WWebLoadUtils === 'function') {
+        console.log('[WA SyncWatch] Injecting window.WWebJS via fallback LoadUtils...');
+        try {
+            await activeClient.pupPage.evaluate(WWebLoadUtils);
+            const start = Date.now();
+            while (Date.now() - start < 10000) {
+                hasWWebJS = await activeClient.pupPage.evaluate(() => typeof window.WWebJS !== 'undefined').catch(() => false);
+                if (hasWWebJS) break;
+                await new Promise((r) => setTimeout(r, 200));
+            }
+        } catch (err) {
+            console.error('[WA SyncWatch] Fallback LoadUtils failed:', err && err.message ? err.message : err);
+        }
+    }
+
+    if (!hasWWebJS) {
+        return false;
+    }
+
+    if (!activeClient.info) {
+        try {
+            const rawInfo = await activeClient.pupPage.evaluate(() => {
+                let connData = {};
+                try {
+                    const connMod = window.require('WAWebConnModel');
+                    if (connMod && connMod.Conn && typeof connMod.Conn.serialize === 'function') {
+                        connData = connMod.Conn.serialize() || {};
+                    }
+                } catch (_) {}
+                let wid = null;
+                try {
+                    const meMod = window.require('WAWebUserPrefsMeUser');
+                    wid = (meMod.getMaybeMePnUser && meMod.getMaybeMePnUser()) ||
+                          (meMod.getMaybeMeLidUser && meMod.getMaybeMeLidUser()) ||
+                          null;
+                } catch (_) {}
+                return { ...connData, wid };
+            });
+            activeClient.info = WWebClientInfo ? new WWebClientInfo(activeClient, rawInfo) : rawInfo;
+        } catch (infoErr) {
+            console.log('[WA SyncWatch] Fallback client info notice:', infoErr && infoErr.message ? infoErr.message : infoErr);
+            activeClient.info = { wid: null, pushname: null, platform: 'web' };
+        }
+    }
+
+    if (!activeClient.interface && WWebInterfaceController) {
+        try {
+            activeClient.interface = new WWebInterfaceController(activeClient);
+        } catch (_) {}
+    }
+
+    if (!activeClient._smartLaundryFallbackListenersBound && typeof activeClient.attachEventListeners === 'function') {
+        activeClient._smartLaundryFallbackListenersBound = true;
+        try {
+            await activeClient.attachEventListeners();
+        } catch (listenerErr) {
+            console.error('[WA SyncWatch] Non-fatal attachEventListeners notice (pengiriman WA tetap aktif):', listenerErr && listenerErr.message ? listenerErr.message : listenerErr);
+        }
+    }
+
+    await onClientReady(activeClient);
+    return true;
+}
+
+async function recoverReadyState(activeClient, sourceLabel = 'sync-watch') {
+    if (!activeClient || client !== activeClient || isDestroying || isHandlingSessionExpiry) {
+        return false;
+    }
+    if (isReady) {
+        stopReadySyncWatcher();
+        return true;
+    }
+    if (readyRecoveryInFlight) {
+        return false;
+    }
+    readyRecoveryInFlight = true;
+    try {
+        const probe = await probeClientReadiness(activeClient);
+        const initAgeMs = lastInitAttemptAt > 0 ? Math.max(0, Date.now() - lastInitAttemptAt) : 0;
+        const action = classifyReadinessProbe({
+            ...probe,
+            isReady,
+            isInitializing,
+            initAgeMs,
+        });
+
+        if (action === 'already_ready') {
+            stopReadySyncWatcher();
+            return true;
+        }
+        if (action === 'dead') {
+            stopReadySyncWatcher();
+            return false;
+        }
+
+        if (action === 'qr_visible') {
+            if (isInitializing) {
+                isInitializing = false;
+            }
+            if (!currentQR && probe.qrDataUrl) {
+                currentQRDataUrl = probe.qrDataUrl;
+            }
+            if (waState !== 'qr_ready') {
+                waState = 'qr_ready';
+                lastInitError = null;
+            }
+            return false;
+        }
+
+        if (action === 'init_stuck') {
+            console.log(`[WA SyncWatch] Inisialisasi melewati batas waktu (${Math.round(initAgeMs / 1000)}s) tanpa ready/QR (${sourceLabel}). Membuka kunci isInitializing agar bisa dipulihkan.`);
+            isInitializing = false;
+            return false;
+        }
+
+        if (action === 'reinject') {
+            console.log(`[WA SyncWatch] WA Web sudah login (${probe.socketState}, paneSide=${probe.hasPaneSide}) tetapi inject() belum terpasang (${sourceLabel}). Menjalankan re-inject...`);
+            try {
+                await activeClient.inject();
+                attachPostLoginFrameHandler(activeClient);
+                await attachPageUiHooks(activeClient);
+            } catch (reinjectErr) {
+                console.error('[WA SyncWatch] Re-inject notice:', reinjectErr && reinjectErr.message ? reinjectErr.message : reinjectErr);
+                return false;
+            }
+            // Re-probe right after inject to immediately trigger missed hasSynced if needed
+            const postProbe = await probeClientReadiness(activeClient);
+            if (!postProbe.alive) return false;
+            if (postProbe.hasWWebJS) {
+                return await fallbackPromoteWWebJSReady(activeClient);
+            }
+            if (postProbe.hasOnSyncedFn && (postProbe.hasSynced || postProbe.hasPaneSide)) {
+                try {
+                    await activeClient.pupPage.evaluate(async () => {
+                        if (typeof window.onAppStateHasSyncedEvent === 'function') {
+                            await window.onAppStateHasSyncedEvent();
+                        }
+                    });
+                } catch (syncErr) {
+                    console.error('[WA SyncWatch] onAppStateHasSyncedEvent after reinject threw:', syncErr && syncErr.message ? syncErr.message : syncErr);
+                }
+                await new Promise((r) => setTimeout(r, 300));
+                if (isReady) return true;
+                return await fallbackPromoteWWebJSReady(activeClient);
+            }
+            return isReady;
+        }
+
+        if (action === 'trigger_has_synced') {
+            readySyncTriggerAttempts++;
+            console.log(`[WA SyncWatch] Terdeteksi WA Web sudah tersinkronisasi (hasSynced=${probe.hasSynced}, state=${probe.socketState}, paneSide=${probe.hasPaneSide}, attempt=${readySyncTriggerAttempts}, via=${sourceLabel}). Memicu sinkronisasi ready...`);
+            try {
+                await activeClient.pupPage.evaluate(async () => {
+                    if (typeof window.onAppStateHasSyncedEvent === 'function') {
+                        await window.onAppStateHasSyncedEvent();
+                    }
+                });
+            } catch (syncErr) {
+                console.error('[WA SyncWatch] onAppStateHasSyncedEvent error (menjalankan fallback promote):', syncErr && syncErr.message ? syncErr.message : syncErr);
+            }
+            await new Promise((r) => setTimeout(r, 300));
+            if (isReady) {
+                return true;
+            }
+            return await fallbackPromoteWWebJSReady(activeClient);
+        }
+
+        if (action === 'trigger_ready_direct') {
+            console.log(`[WA SyncWatch] window.WWebJS sudah aktif & WA Web terhubung (${sourceLabel}). Menyelesaikan status ready...`);
+            return await fallbackPromoteWWebJSReady(activeClient);
+        }
+
+        return false;
+    } finally {
+        readyRecoveryInFlight = false;
+    }
+}
+
+function startReadySyncWatcher(activeClient) {
+    stopReadySyncWatcher();
+    if (!activeClient || !activeClient.pupPage) return;
+    const poll = async () => {
+        if (readySyncWatchBusy) return;
+        if (client !== activeClient || isReady || isDestroying || isHandlingSessionExpiry) {
+            stopReadySyncWatcher();
+            return;
+        }
+        if (!activeClient.pupBrowser || !activeClient.pupBrowser.isConnected() || !activeClient.pupPage || activeClient.pupPage.isClosed()) {
+            stopReadySyncWatcher();
+            return;
+        }
+        readySyncWatchBusy = true;
+        try {
+            await recoverReadyState(activeClient, 'sync-watch');
+        } finally {
+            readySyncWatchBusy = false;
+        }
+    };
+    poll();
+    readySyncWatchTimer = setInterval(poll, 2000);
+}
+
+async function attachPageUiHooks(activeClient) {
+    if (!activeClient || !activeClient.pupPage || activeClient.pupPage.isClosed()) {
+        return;
+    }
+    const page = activeClient.pupPage;
+    if (activeClient._smartLaundryUiHooksPage === page) {
+        return;
+    }
+    activeClient._smartLaundryUiHooksPage = page;
+
+    try {
+        await page.exposeFunction('onNodeWindowCloseRequested', () => {
+            console.log('[WA GUI] Close / hide button clicked. Hiding window to background...');
+            hideWhatsAppWindow();
+        });
+    } catch (_) {}
+
+    try {
+        await page.exposeFunction('onNodeLogoutRequested', async () => {
+            console.log('[WA GUI] In-page logout requested. Purging session...');
+            await executeLogout();
+        });
+    } catch (_) {}
+
+    page.on('dialog', async (dialog) => {
+        if (dialog.type() === 'beforeunload') {
+            try {
+                await dialog.dismiss();
+            } catch (_) {}
+            await hideWhatsAppWindow();
+        }
+    });
+
+    const installUiScript = () => {
+        if (!window.__smartLaundryBeforeUnloadBound) {
+            window.__smartLaundryBeforeUnloadBound = true;
+            window.addEventListener('beforeunload', (e) => {
+                try {
+                    if (window.onNodeWindowCloseRequested) {
+                        window.onNodeWindowCloseRequested();
+                    }
+                } catch (_) {}
+                e.preventDefault();
+                e.returnValue = '';
+                return '';
+            });
+        }
+
+        const injectHideBar = () => {
+            if (document.getElementById('smart-laundry-hide-bar') || !document.body) return;
+            const bar = document.createElement('div');
+            bar.id = 'smart-laundry-hide-bar';
+            bar.style.cssText = 'position:fixed;top:0;left:0;right:0;height:38px;background:linear-gradient(90deg,#0f766e,#0d9488);color:white;display:flex;align-items:center;justify-content:space-between;padding:0 16px;font-family:Segoe UI,Helvetica,Arial,sans-serif;font-size:13px;font-weight:500;z-index:9999999;box-shadow:0 2px 8px rgba(0,0,0,0.25);';
+            bar.innerHTML = '<div style="display:flex;align-items:center;gap:8px;"><span style="font-size:16px;">🧺</span><span><b>Smart Laundry</b> — <span style="opacity:0.9;">Layanan WhatsApp Aktif</span></span></div><div style="display:flex;align-items:center;gap:8px;"><button id="smart-laundry-logout-btn" style="background:rgba(239,68,68,0.25);border:1px solid rgba(239,68,68,0.6);color:white;padding:4px 12px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:4px;transition:background 0.2s;"><span>🚪</span> Logout</button><button id="smart-laundry-hide-btn" style="background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.4);color:white;padding:4px 14px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;transition:background 0.2s;"><span>✕</span> Tutup / Sembunyikan</button></div>';
+            document.body.prepend(bar);
+            document.body.style.paddingTop = '38px';
+
+            const hideBtn = document.getElementById('smart-laundry-hide-btn');
+            if (hideBtn) {
+                hideBtn.onmouseover = () => { hideBtn.style.background = 'rgba(255,255,255,0.35)'; };
+                hideBtn.onmouseout = () => { hideBtn.style.background = 'rgba(255,255,255,0.2)'; };
+                hideBtn.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (window.onNodeWindowCloseRequested) {
+                        window.onNodeWindowCloseRequested();
+                    }
+                });
+            }
+
+            const logoutBtn = document.getElementById('smart-laundry-logout-btn');
+            if (logoutBtn) {
+                logoutBtn.onmouseover = () => { logoutBtn.style.background = 'rgba(239,68,68,0.85)'; };
+                logoutBtn.onmouseout = () => { logoutBtn.style.background = 'rgba(239,68,68,0.25)'; };
+                logoutBtn.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (confirm('Apakah Anda yakin ingin mengeluarkan akun WhatsApp ini dari sistem?')) {
+                        if (window.onNodeLogoutRequested) {
+                            window.onNodeLogoutRequested();
+                        }
+                    }
+                });
+            }
+        };
+
+        if (!window.__smartLaundryHideBarTimer) {
+            window.__smartLaundryHideBarTimer = setInterval(injectHideBar, 2000);
+        }
+        if (document.readyState === 'loading') {
+            window.addEventListener('DOMContentLoaded', injectHideBar, { once: true });
+        } else {
+            injectHideBar();
+        }
+    };
+
+    try {
+        await page.evaluateOnNewDocument(installUiScript);
+    } catch (_) {}
+    try {
+        await page.evaluate(installUiScript);
+    } catch (_) {}
+
+    page.on('console', msg => {
+        const text = msg.text();
+        if (text.includes('Haste-supplied') || text.includes('fburl.com') || text.includes('QPL event')) {
+            return;
+        }
+        if (text.includes('error') || text.includes('failed') || text.includes('Poll') || text.includes('WWebJS')) {
+            console.log('[Puppeteer Console]', text);
+        }
+    });
+}
+
+async function probeLoginPage(activeClient) {
+    if (!activeClient || !activeClient.pupPage || activeClient.pupPage.isClosed()) {
+        return { alive: false, url: '', hasSocket: false, qrDataUrl: null };
+    }
+    try {
+        const res = await activeClient.pupPage.evaluate(() => {
+            let hasSocket = false;
+            try {
+                const m = window.require && window.require('WAWebSocketModel');
+                hasSocket = Boolean(m && m.Socket);
+            } catch (_) {}
+            let qrDataUrl = null;
+            if (!hasSocket) {
+                const canvases = Array.from(document.querySelectorAll('canvas'));
+                const best = canvases.find((c) => c.width >= 100 && c.height >= 100) || null;
+                if (best) {
+                    try { qrDataUrl = best.toDataURL('image/png'); } catch (_) {}
+                }
+            }
+            return { url: location.href || '', hasSocket, qrDataUrl };
+        });
+        return { alive: true, ...res };
+    } catch (_) {
+        return { alive: false, url: '', hasSocket: false, qrDataUrl: null };
+    }
+}
+
+function attachPostLoginFrameHandler(activeClient) {
+    if (!activeClient || !activeClient.pupPage || activeClient._smartLaundryFrameBound) {
+        return;
+    }
+    activeClient._smartLaundryFrameBound = true;
+    activeClient.pupPage.on('framenavigated', async (frame) => {
+        try {
+            if (frame !== activeClient.pupPage.mainFrame()) return;
+            const url = frame.url() || '';
+            if (url.includes('post_logout=1') || activeClient.lastLoggedOut) {
+                activeClient.emit('disconnected', 'LOGOUT');
+                activeClient.lastLoggedOut = false;
+                return;
+            }
+            if (!url.includes('/login')) {
+                await activeClient.inject();
+            }
+        } catch (err) {
+            console.log('[WA LoginWatch] Re-inject after navigation notice:', err && err.message ? err.message : err);
+        }
+    });
+}
+
+function startLoginPageWatcher(activeClient) {
+    stopLoginPageWatcher();
+    if (!activeClient || !activeClient.pupPage) return;
+    console.log('[WA LoginWatch] Menjaga jendela QR /login/ tetap terbuka sambil menunggu scan & login...');
+    const poll = async () => {
+        if (loginPageWatchBusy) return;
+        if (client !== activeClient || isReady || isDestroying || isHandlingSessionExpiry) {
+            stopLoginPageWatcher();
+            return;
+        }
+        if (!activeClient.pupBrowser || !activeClient.pupBrowser.isConnected() || !activeClient.pupPage || activeClient.pupPage.isClosed()) {
+            stopLoginPageWatcher();
+            return;
+        }
+        loginPageWatchBusy = true;
+        try {
+            const probe = await probeLoginPage(activeClient);
+            if (!probe.alive) {
+                return;
+            }
+            if (!probe.hasSocket) {
+                if (probe.qrDataUrl) {
+                    currentQR = null;
+                    currentQRDataUrl = probe.qrDataUrl;
+                    waState = 'qr_ready';
+                    lastInitError = null;
+                } else {
+                    waState = 'needs_relogin';
+                }
+                return;
+            }
+            // User completed login on /login/ and WA loaded WAWebSocketModel.Socket!
+            console.log(`[WA LoginWatch] Login terdeteksi (${probe.url})! Menghubungkan whatsapp-web.js...`);
+            currentQRDataUrl = null;
+            waState = 'initializing';
+            lastInitError = null;
+            needsRelogin = false;
+            try {
+                await activeClient.inject();
+                attachPostLoginFrameHandler(activeClient);
+                await attachPageUiHooks(activeClient);
+                stopLoginPageWatcher();
+                startReadySyncWatcher(activeClient);
+            } catch (injectErr) {
+                loginInjectRetries++;
+                const emsg = injectErr && injectErr.message ? injectErr.message : String(injectErr);
+                console.error(`[WA LoginWatch] Inject retry ${loginInjectRetries}/5 failed: ${emsg}`);
+                if (loginInjectRetries >= 5) {
+                    stopLoginPageWatcher();
+                    lastInitError = emsg;
+                    waState = 'error';
+                    needsRelogin = true;
+                }
+            }
+        } finally {
+            loginPageWatchBusy = false;
+        }
+    };
+    poll();
+    loginPageWatchTimer = setInterval(poll, 2000);
+}
+
+function attachBrowserDisconnectHandler(activeClient) {
+    if (!activeClient || !activeClient.pupBrowser || activeClient._smartLaundryDisconnectBound) {
+        return;
+    }
+    activeClient._smartLaundryDisconnectBound = true;
+    activeClient.pupBrowser.on('disconnected', () => {
+        if (client !== activeClient && !isIntentionalDestroy) {
+            return;
+        }
+        stopLoginPageWatcher();
+        stopReadySyncWatcher();
+        console.log('[WA] Chromium browser process disconnected / closed.');
+        isReady = false;
+        isInitializing = false;
+        clientInfo = null;
+        currentQR = null;
+        currentQRDataUrl = null;
+        cdpSession = null;
+        cdpWindowId = null;
+        currentClientHasUnlimitedQr = false;
+
+        if (!shouldAutoReconnectTransient({
+            isIntentionalDestroy,
+            isDestroying,
+            needsRelogin: needsRelogin || isHandlingSessionExpiry,
+            hasSavedSession: hasSavedSession(),
+            reconnectFailures,
+        })) {
+            if (!isIntentionalDestroy && !isDestroying && !needsRelogin) {
+                waState = hasSavedSession() ? 'error' : 'needs_relogin';
+                if (!hasSavedSession()) needsRelogin = true;
+            }
+            console.log('[WA] Skip browser auto-reconnect (intentional/needs_relogin/max retries reached).');
+            return;
+        }
+
+        reconnectFailures++;
+        const delayMs = computeReconnectDelayMs(reconnectFailures);
+        if (!reconnectTimer) {
+            console.log(`[WA] Re-launching Chromium in background in ${delayMs / 1000}s (attempt ${reconnectFailures}/2)...`);
+            reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                if (!isReady && !isInitializing && !needsRelogin && hasSavedSession()) {
+                    initializeClient({ showWindow: false });
+                }
+            }, delayMs);
+        }
+    });
+}
+
+async function waitForCleanupIdle(maxWaitMs = 10000) {
+    const start = Date.now();
+    while ((isDestroying || isHandlingSessionExpiry) && (Date.now() - start) < maxWaitMs) {
+        await new Promise((r) => setTimeout(r, 200));
+    }
+}
 
 async function initializeClient(options = {}) {
     if (options.showWindow !== undefined) {
         shouldShowWindowOnReady = Boolean(options.showWindow);
     }
-    if (isInitializing || isDestroying) {
-        console.log(`[WA] Skip initialization (isInitializing=${isInitializing}, isDestroying=${isDestroying})`);
+    const isUserOpen = Boolean(options.showWindow ?? shouldShowWindowOnReady);
+    const allowUnlimitedQr = Boolean(options.allowUnlimitedQr ?? isUserOpen);
+
+    if (options.force && !options.isCleanRetry) {
+        await waitForCleanupIdle(10000);
+        didCleanRetryForOpenGui = false;
+    }
+
+    const shouldPreCleanSession = Boolean(
+        options.force &&
+        !options.isCleanRetry &&
+        isUserOpen &&
+        shouldCleanSessionBeforeUserOpen({
+            needsRelogin,
+            hasSavedSession: hasSavedSession(),
+            lastInitError,
+            lastDisconnectReason,
+        })
+    );
+
+    if (options.force) {
+        needsRelogin = false;
+        lastDisconnectReason = null;
+        lastInitError = null;
+        reconnectFailures = 0;
+    }
+    if (needsRelogin && !options.force) {
+        console.log('[WA] Skip auto-initialization: session requires manual relogin (click "Buka WhatsApp Web").');
+        return;
+    }
+    if (isInitializing || isDestroying || isHandlingSessionExpiry) {
+        console.log(`[WA] Skip initialization (isInitializing=${isInitializing}, isDestroying=${isDestroying}, isHandlingSessionExpiry=${isHandlingSessionExpiry})`);
         return;
     }
 
@@ -514,170 +1318,155 @@ async function initializeClient(options = {}) {
     }
 
     isInitializing = true;
+    waState = 'initializing';
+    lastInitAttemptAt = Date.now();
     currentQR = null;
-    console.log(`[WA] Initializing WhatsApp client (showWindow=${shouldShowWindowOnReady})...`);
+    console.log(`[WA] Initializing WhatsApp client (showWindow=${shouldShowWindowOnReady}, force=${Boolean(options.force)}, allowUnlimitedQr=${allowUnlimitedQr}, preClean=${shouldPreCleanSession})...`);
 
     // Destroy dead client if exists safely without triggering auto-reconnect cascade
     if (client) {
-        isIntentionalDestroy = true;
-        try {
-            await client.destroy();
-        } catch (_) {}
-        client = null;
-        isIntentionalDestroy = false;
+        await destroyClientSafely(false);
     }
 
-    cdpSession = null;
-    cdpWindowId = null;
+    // If previous attempt already proved the session is expired/corrupt (e.g. reading 'Socket'),
+    // purge stale session files BEFORE launching Chrome so user lands directly on fresh QR.
+    if (shouldPreCleanSession) {
+        console.log('[WA] Clearing broken/expired session before opening fresh QR window...');
+        isDestroying = true;
+        try {
+            await clearSessionData();
+        } finally {
+            isDestroying = false;
+        }
+    }
 
-    client = createNewClient();
+    // Ensure no orphaned Chrome/Edge process from an abrupt exit still holds wa_auth\session lock
+    await cleanupOrphanedSessionBrowsers(path.join(AUTH_DATA_PATH, 'session'));
+
+    client = createNewClient({ allowUnlimitedQr });
+    const activeClient = client;
 
     try {
-        await client.initialize();
+        await activeClient.initialize();
 
         // Hook Chromium process disconnect / exit
-        if (client.pupBrowser) {
-            client.pupBrowser.on('disconnected', () => {
-                console.log('[WA] Chromium browser process disconnected / closed.');
-                isReady = false;
-                isInitializing = false;
-                clientInfo = null;
-                currentQR = null;
-                cdpSession = null;
-                cdpWindowId = null;
+        attachBrowserDisconnectHandler(activeClient);
 
-                // If this disconnect was intentional (client.destroy / logout), do not trigger auto-reconnect
-                if (isIntentionalDestroy || isDestroying) return;
-
-                // Only reconnect if a valid authenticated session flag exists
-                if (hasSavedSession() && reconnectFailures < 3) {
-                    reconnectFailures++;
-                    if (!reconnectTimer) {
-                        console.log(`[WA] Re-launching Chromium in background in 3s (attempt ${reconnectFailures}/3)...`);
-                        reconnectTimer = setTimeout(() => {
-                            reconnectTimer = null;
-                            if (!isReady && !isInitializing && hasSavedSession()) {
-                                initializeClient({ showWindow: false });
-                            }
-                        }, 3000);
-                    }
-                } else {
-                    console.log('[WA] Skip browser auto-reconnect: no valid auth flag or max retries reached.');
-                }
-            });
-        }
-
-        if (client.pupPage) {
-            // Expose onNodeWindowCloseRequested so page close button can trigger hide
-            try {
-                await client.pupPage.exposeFunction('onNodeWindowCloseRequested', () => {
-                    console.log('[WA GUI] Close / hide button clicked. Hiding window to background...');
-                    hideWhatsAppWindow();
-                });
-            } catch (_) {}
-
-            // Expose onNodeLogoutRequested so in-page logout button can purge session
-            try {
-                await client.pupPage.exposeFunction('onNodeLogoutRequested', async () => {
-                    console.log('[WA GUI] In-page logout requested. Purging session...');
-                    await executeLogout();
-                });
-            } catch (_) {}
-
-            // Dialog handler: when user clicks X, beforeunload shows dialog. We dismiss it and hide the window!
-            client.pupPage.on('dialog', async (dialog) => {
-                if (dialog.type() === 'beforeunload') {
-                    try {
-                        await dialog.dismiss();
-                    } catch (_) {}
-                    await hideWhatsAppWindow();
-                }
-            });
-
-            // Evaluate beforeunload interceptor & inject floating hide bar
-            await client.pupPage.evaluateOnNewDocument(() => {
-                window.addEventListener('beforeunload', (e) => {
-                    try {
-                        if (window.onNodeWindowCloseRequested) {
-                            window.onNodeWindowCloseRequested();
-                        }
-                    } catch (_) {}
-                    e.preventDefault();
-                    e.returnValue = '';
-                    return '';
-                });
-
-                window.addEventListener('DOMContentLoaded', () => {
-                    const injectHideBar = () => {
-                        if (document.getElementById('smart-laundry-hide-bar') || !document.body) return;
-                        const bar = document.createElement('div');
-                        bar.id = 'smart-laundry-hide-bar';
-                        bar.style.cssText = 'position:fixed;top:0;left:0;right:0;height:38px;background:linear-gradient(90deg,#0f766e,#0d9488);color:white;display:flex;align-items:center;justify-content:space-between;padding:0 16px;font-family:Segoe UI,Helvetica,Arial,sans-serif;font-size:13px;font-weight:500;z-index:9999999;box-shadow:0 2px 8px rgba(0,0,0,0.25);';
-                        bar.innerHTML = '<div style="display:flex;align-items:center;gap:8px;"><span style="font-size:16px;">🧺</span><span><b>Smart Laundry</b> — <span style="opacity:0.9;">Layanan WhatsApp Aktif</span></span></div><div style="display:flex;align-items:center;gap:8px;"><button id="smart-laundry-logout-btn" style="background:rgba(239,68,68,0.25);border:1px solid rgba(239,68,68,0.6);color:white;padding:4px 12px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:4px;transition:background 0.2s;"><span>🚪</span> Logout</button><button id="smart-laundry-hide-btn" style="background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.4);color:white;padding:4px 14px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;transition:background 0.2s;"><span>✕</span> Tutup / Sembunyikan</button></div>';
-                        document.body.prepend(bar);
-                        document.body.style.paddingTop = '38px';
-
-                        const hideBtn = document.getElementById('smart-laundry-hide-btn');
-                        if (hideBtn) {
-                            hideBtn.onmouseover = () => { hideBtn.style.background = 'rgba(255,255,255,0.35)'; };
-                            hideBtn.onmouseout = () => { hideBtn.style.background = 'rgba(255,255,255,0.2)'; };
-                            hideBtn.addEventListener('click', (e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                if (window.onNodeWindowCloseRequested) {
-                                    window.onNodeWindowCloseRequested();
-                                }
-                            });
-                        }
-
-                        const logoutBtn = document.getElementById('smart-laundry-logout-btn');
-                        if (logoutBtn) {
-                            logoutBtn.onmouseover = () => { logoutBtn.style.background = 'rgba(239,68,68,0.85)'; };
-                            logoutBtn.onmouseout = () => { logoutBtn.style.background = 'rgba(239,68,68,0.25)'; };
-                            logoutBtn.addEventListener('click', (e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                if (confirm('Apakah Anda yakin ingin mengeluarkan akun WhatsApp ini dari sistem?')) {
-                                    if (window.onNodeLogoutRequested) {
-                                        window.onNodeLogoutRequested();
-                                    }
-                                }
-                            });
-                        }
-                    };
-
-                    setInterval(injectHideBar, 2000);
-                    injectHideBar();
-                });
-            });
+        if (client === activeClient && activeClient.pupPage) {
+            await attachPageUiHooks(activeClient);
 
             // If initialized in background, hide window as soon as page loads
             if (!shouldShowWindowOnReady) {
                 setTimeout(hideWhatsAppWindow, 1000);
             }
-
-            // Console logging
-            client.pupPage.on('console', msg => {
-                const text = msg.text();
-                if (text.includes('Haste-supplied') || text.includes('fburl.com') || text.includes('QPL event')) {
-                    return;
-                }
-                if (text.includes('error') || text.includes('failed') || text.includes('Poll') || text.includes('WWebJS')) {
-                    console.log('[Puppeteer Console]', text);
-                }
-            });
         }
+
+        // Proactively watch for already-synced WA Web sessions (fixes whatsapp-web.js change:hasSynced race)
+        startReadySyncWatcher(activeClient);
     } catch (err) {
-        console.error('[WA] Initialization error:', err.message);
+        const msg = err && err.message ? err.message : String(err);
+        // Re-read live global flag in case user clicked WA while a background startup init was in flight
+        const effectiveUserOpen = Boolean(isUserOpen || shouldShowWindowOnReady);
+        console.error(`[WA] Initialization error (effectiveUserOpen=${effectiveUserOpen}):`, msg);
         isInitializing = false;
         isReady = false;
+        lastInitError = msg;
+
+        const browserConnected = Boolean(activeClient && activeClient.pupBrowser && activeClient.pupBrowser.isConnected());
+
+        // WhatsApp Web A/B routes logged-out sessions to https://web.whatsapp.com/login/
+        // where WAWebSocketModel is null until the user scans the QR canvas.
+        // If the user opened WA, keep THAT window open and watch until login finishes!
+        if (effectiveUserOpen && browserConnected && !isNetworkInitError(msg)) {
+            const probe = await probeLoginPage(activeClient);
+            const onLoginRoute = probe.url.includes('/login') || Boolean(probe.qrDataUrl);
+            if (onLoginRoute) {
+                console.log(`[WA] Detected live WA /login/ screen (${probe.url}, hasCanvas=${Boolean(probe.qrDataUrl)}). Keeping QR window open until login!`);
+                markAuthenticated(false);
+                attachBrowserDisconnectHandler(activeClient);
+                needsRelogin = true;
+                currentQR = null;
+                currentQRDataUrl = probe.qrDataUrl || null;
+                waState = probe.qrDataUrl ? 'qr_ready' : 'needs_relogin';
+                lastDisconnectReason = 'LOGIN_PAGE_WAITING_SCAN';
+                lastInitError = null;
+                startLoginPageWatcher(activeClient);
+                await showWhatsAppWindow();
+                return;
+            }
+        }
+
+        // If the user explicitly clicked WA and a broken/stale session failed (e.g. reading 'Socket'),
+        // purge the broken session ONCE and immediately reopen a fresh QR window waiting for login.
+        if (shouldRetryCleanQrOnUserOpen({
+            isUserOpen: effectiveUserOpen,
+            hasRetriedClean: didCleanRetryForOpenGui,
+            errOrReason: msg,
+        })) {
+            console.log(`[WA] User-open recovery: clearing broken session after "${msg}" and reopening fresh QR window...`);
+            didCleanRetryForOpenGui = true;
+            isDestroying = true;
+            try {
+                await destroyClientSafely(false);
+                await clearSessionData();
+            } finally {
+                isDestroying = false;
+            }
+            return initializeClient({
+                showWindow: true,
+                force: true,
+                allowUnlimitedQr: true,
+                isCleanRetry: true,
+            });
+        }
+
+        if (!shouldAutoCloseOnInitError({ isUserOpen: effectiveUserOpen, err: msg, browserConnected })) {
+            console.log('[WA] Keeping WhatsApp Web window open (user-opened fallback) so user can inspect/login instead of auto-closing.');
+            attachBrowserDisconnectHandler(activeClient);
+            needsRelogin = true;
+            waState = 'error';
+            lastDisconnectReason = lastDisconnectReason || 'INIT_INJECT_FAILED';
+            startLoginPageWatcher(activeClient);
+            await showWhatsAppWindow();
+            return;
+        }
+
+        await destroyClientSafely(false);
+        if (isFatalSessionReason(msg) || isBrokenSessionInitError(msg) || (!hasSavedSession() && !options.force)) {
+            markAuthenticated(false);
+            needsRelogin = true;
+            waState = 'needs_relogin';
+            lastDisconnectReason = lastDisconnectReason || 'SESSION_EXPIRED';
+        } else if (!needsRelogin) {
+            waState = 'error';
+            if (!isNetworkInitError(msg)) {
+                reconnectFailures++;
+            }
+        }
     }
 }
 
 function onQrReceived(qr) {
+    // If authenticated.flag existed, the saved session expired on the phone/server side -> clear flag so watchdogs won't loop
+    if (hasSavedSession()) {
+        console.log('[WA] Saved session is no longer valid (WhatsApp requested QR). Clearing stale auth flag.');
+        markAuthenticated(false);
+        lastDisconnectReason = 'SESSION_EXPIRED';
+    }
+    stopLoginPageWatcher();
     currentQR = qr;
+    currentQRDataUrl = null;
     isInitializing = false;
+    isReady = false;
+    lastInitError = null;
+    waState = 'qr_ready';
     console.log('[WA] New QR code generated. Siap dipindai dari layar Pengaturan maupun jendela Web.');
+    if (shouldShowWindowOnReady) {
+        showWhatsAppWindow();
+    }
+    if (!readySyncWatchTimer && client && client.pupPage) {
+        startReadySyncWatcher(client);
+    }
 }
 
 async function applyIdbPatch(page) {
@@ -703,10 +1492,27 @@ async function applyIdbPatch(page) {
     }
 }
 
-async function onClientReady() {
+async function onClientReady(expectedClient = null) {
+    if (expectedClient && client !== expectedClient) {
+        return;
+    }
+    if (isReady) {
+        stopLoginPageWatcher();
+        stopReadySyncWatcher();
+        return;
+    }
+    stopLoginPageWatcher();
+    stopReadySyncWatcher();
     isReady = true;
     isInitializing = false;
+    needsRelogin = false;
+    didCleanRetryForOpenGui = false;
+    waState = 'ready';
+    lastDisconnectReason = null;
+    lastInitError = null;
+    reconnectFailures = 0;
     currentQR = null;
+    currentQRDataUrl = null;
     clientInfo = client ? client.info : null;
     serviceStartTime = Math.floor(Date.now() / 1000);
     markAuthenticated(true);
@@ -715,6 +1521,10 @@ async function onClientReady() {
     console.log('  ✅ WHATSAPP CONNECTED!');
     console.log(`  📱 Nomor: ${phoneNumber}`);
     console.log('========================================\n');
+
+    if (client && client.pupPage) {
+        await attachPageUiHooks(client);
+    }
 
     if (shouldShowWindowOnReady) {
         await showWhatsAppWindow();
@@ -1484,11 +2294,7 @@ function onAuthenticated() {
 
 async function onAuthFailure(msg) {
     console.error('[WA] Authentication failed / session expired:', msg);
-    if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-    }
-    await clearSessionData();
+    await handleSessionExpired(`AUTH_FAILURE: ${msg || 'expired'}`, { clearFiles: true });
 }
 
 async function onDisconnected(reason) {
@@ -1497,36 +2303,42 @@ async function onDisconnected(reason) {
     isInitializing = false;
     clientInfo = null;
     currentQR = null;
+    currentQRDataUrl = null;
     cdpSession = null;
     cdpWindowId = null;
 
-    // If logged out from phone / device or session terminated, immediately purge stale session!
-    if (reason === 'LOGOUT' || reason === 'NAVIGATION') {
-        console.log('[WA] User logged out from device or session terminated. Purging session files...');
-        if (reconnectTimer) {
-            clearTimeout(reconnectTimer);
-            reconnectTimer = null;
-        }
-        await clearSessionData();
-        return; // Do NOT auto-reconnect with stale session!
-    }
-
     if (isIntentionalDestroy || isDestroying) return;
 
-    // For transient disconnects, only reconnect if there is a valid authenticated flag
-    if (hasSavedSession() && reconnectFailures < 3) {
-        reconnectFailures++;
-        if (!reconnectTimer) {
-            console.log(`[WA] Attempting transient reconnect in background (attempt ${reconnectFailures}/3)...`);
-            reconnectTimer = setTimeout(() => {
-                reconnectTimer = null;
-                if (!isReady && !isInitializing && hasSavedSession()) {
-                    initializeClient({ showWindow: false });
-                }
-            }, 3000);
-        }
-    } else {
-        console.log('[WA] Auto-reconnect skipped (no valid auth flag or max retries reached).');
+    // If logged out from phone/device, navigation redirect, conflict, or QR retries exhausted:
+    // destroy Chrome FIRST, purge session cleanly, enter needs_relogin, and NEVER auto-restart!
+    if (isFatalSessionReason(reason)) {
+        await handleSessionExpired(reason, { clearFiles: true });
+        return;
+    }
+
+    if (!shouldAutoReconnectTransient({
+        isIntentionalDestroy,
+        isDestroying,
+        needsRelogin: needsRelogin || isHandlingSessionExpiry,
+        hasSavedSession: hasSavedSession(),
+        reconnectFailures,
+    })) {
+        waState = hasSavedSession() ? 'error' : 'needs_relogin';
+        lastDisconnectReason = String(reason || 'DISCONNECTED');
+        console.log('[WA] Auto-reconnect skipped (needs_relogin / no valid auth flag / max retries reached).');
+        return;
+    }
+
+    reconnectFailures++;
+    const delayMs = computeReconnectDelayMs(reconnectFailures);
+    if (!reconnectTimer) {
+        console.log(`[WA] Attempting transient reconnect in background in ${delayMs / 1000}s (attempt ${reconnectFailures}/2)...`);
+        reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            if (!isReady && !isInitializing && !needsRelogin && hasSavedSession()) {
+                initializeClient({ showWindow: false });
+            }
+        }, delayMs);
     }
 }
 
@@ -1534,29 +2346,81 @@ async function onDisconnected(reason) {
 
 /**
  * GET /open-gui
- * Activates and brings the live WhatsApp Web GUI window to the front
+ * Explicit user action: clears needs_relogin lockout and opens/focuses WhatsApp Web GUI once
  */
 app.get('/open-gui', (req, res) => {
     lastRequestTime = Date.now();
-    res.json({ success: true, message: 'Membuka jendela WhatsApp Web...' });
+    res.json({ success: true, message: 'Membuka jendela WhatsApp Web (QR)...' });
 
-    // Execute bringToFront or initializeClient asynchronously in background
     (async () => {
         try {
             shouldShowWindowOnReady = true;
-            if (!client || !client.pupBrowser || !client.pupBrowser.isConnected()) {
-                console.log('[WA GUI] Browser not running or disconnected. Initializing fresh WhatsApp client with window...');
-                await initializeClient({ showWindow: true });
+            const browserAlive = Boolean(client && client.pupBrowser && client.pupBrowser.isConnected());
+            const hasLiveQr = Boolean(currentQR || currentQRDataUrl);
+            const initAgeMs = lastInitAttemptAt > 0 ? Math.max(0, Date.now() - lastInitAttemptAt) : 0;
+            const guiAction = shouldOpenGuiTriggerAction({
+                browserAlive,
+                isReady,
+                isInitializing,
+                hasLoginWatcher: Boolean(loginPageWatchTimer),
+                waState,
+                hasLiveQr,
+                currentClientHasUnlimitedQr,
+                initAgeMs,
+            });
+
+            if (guiAction === 'show_only') {
+                console.log(`[WA GUI] Showing existing WhatsApp window (isReady=${isReady}, state=${waState})...`);
+                await showWhatsAppWindow();
                 return;
             }
 
-            // Window is already active (either visible or minimized in background), restore and bring to front via CDP
-            await showWhatsAppWindow();
+            if (guiAction === 'probe_and_recover' && client) {
+                console.log(`[WA GUI] Browser terbuka namun belum ready (state=${waState}, isInitializing=${isInitializing}, age=${Math.round(initAgeMs / 1000)}s). Menampilkan jendela & memulihkan sinkronisasi...`);
+                await showWhatsAppWindow();
+                const recovered = await recoverReadyState(client, 'open-gui');
+                if (recovered || isReady) {
+                    console.log('[WA GUI] Sinkronisasi WhatsApp berhasil dipulihkan tanpa restart jendela!');
+                    return;
+                }
+                const stillAlive = Boolean(client && client.pupBrowser && client.pupBrowser.isConnected());
+                const liveQrNow = Boolean(currentQR || currentQRDataUrl);
+                if (stillAlive && !isReady && !readySyncWatchTimer && !loginPageWatchTimer) {
+                    startReadySyncWatcher(client);
+                }
+                if (!stillAlive || (waState === 'initializing' && !liveQrNow && initAgeMs >= 45000)) {
+                    console.log('[WA GUI] Browser macet di initializing tanpa QR/chat. Membuka ulang jendela WhatsApp Web bersih...');
+                    isInitializing = false;
+                    await initializeClient({ showWindow: true, force: true, allowUnlimitedQr: true });
+                }
+                return;
+            }
+
+            console.log(`[WA GUI] Explicit open requested (action=${guiAction}, browserAlive=${browserAlive}, state=${waState}, unlimitedQr=${currentClientHasUnlimitedQr}). Opening fresh WhatsApp Web QR window...`);
+            isInitializing = false;
+            await initializeClient({ showWindow: true, force: true, allowUnlimitedQr: true });
         } catch (e) {
             console.error('[WA GUI] Error opening GUI:', e.message);
-            await initializeClient({ showWindow: true });
+            isInitializing = false;
+            await initializeClient({ showWindow: true, force: true, allowUnlimitedQr: true });
         }
     })();
+});
+
+/**
+ * POST /reconnect
+ * Explicit manual reconnect trigger without wiping session files unless user calls /logout
+ */
+app.post('/reconnect', (req, res) => {
+    lastRequestTime = Date.now();
+    if (isReady) {
+        return res.json({ success: true, state: waState, message: 'WhatsApp sudah terhubung.' });
+    }
+    if (isInitializing) {
+        return res.json({ success: true, state: waState, message: 'WhatsApp sedang menghubungkan...' });
+    }
+    initializeClient({ showWindow: Boolean(req.body?.showWindow), force: true });
+    res.json({ success: true, state: 'initializing', message: 'Memulai ulang koneksi WhatsApp (1x percobaan)...' });
 });
 
 /**
@@ -1570,7 +2434,9 @@ app.all('/logout', async (req, res) => {
         await executeLogout();
         res.json({
             success: true,
-            message: 'Akun WhatsApp berhasil dikeluarkan dan seluruh data sesi lama telah dibersihkan.'
+            needs_relogin: true,
+            state: waState,
+            message: 'Akun WhatsApp berhasil dikeluarkan dan sesi lama dibersihkan. Klik "Buka WhatsApp Web" untuk scan QR baru.'
         });
     } catch (e) {
         console.error('[WA API] Error during logout:', e.message);
@@ -1584,13 +2450,42 @@ app.all('/logout', async (req, res) => {
  */
 app.get('/status', (req, res) => {
     lastRequestTime = Date.now();
+    // Self-heal if browser is alive & logged in while readySyncWatcher was stopped
+    if (
+        !isReady &&
+        client &&
+        client.pupBrowser &&
+        client.pupBrowser.isConnected() &&
+        !readySyncWatchTimer &&
+        !loginPageWatchTimer &&
+        !isDestroying &&
+        !isHandlingSessionExpiry &&
+        (waState === 'initializing' || waState === 'qr_ready')
+    ) {
+        startReadySyncWatcher(client);
+    }
     const phoneNumber = clientInfo?.wid?.user || null;
     res.json({
         connected: isReady,
+        state: isReady ? 'ready' : waState,
+        needs_relogin: needsRelogin,
+        reason: lastDisconnectReason,
+        error: lastInitError,
         phone: phoneNumber ? `+${phoneNumber}` : null,
         platform: clientInfo?.platform || null,
         pushname: clientInfo?.pushname || null
     });
+});
+
+/**
+ * POST /shutdown
+ * Gracefully closes Puppeteer Chromium and exits Node.js cleanly (prevents orphan Chrome locks)
+ */
+app.post('/shutdown', (req, res) => {
+    res.json({ success: true, message: 'Shutting down WhatsApp service cleanly...' });
+    setTimeout(() => {
+        gracefulExit('HTTP /shutdown');
+    }, 50);
 });
 
 /**
@@ -1671,30 +2566,26 @@ app.post('/send', async (req, res) => {
         });
     }
 
-    // If client is currently initializing, wait up to 15 seconds for it to become ready
+    // Wait briefly ONLY if an initialization is already actively running
     if (!isReady && isInitializing) {
-        console.log('[WA] Client is currently initializing, waiting for ready state before sending...');
-        for (let i = 0; i < 30; i++) {
+        console.log('[WA] Client is currently initializing, waiting briefly before sending...');
+        for (let i = 0; i < 20; i++) {
             await new Promise(r => setTimeout(r, 500));
-            if (isReady) break;
+            if (isReady || needsRelogin || !isInitializing) break;
         }
     }
 
+    // Do NOT spawn or restart Chrome from /send when logged out/expired/disconnected.
+    // Returning 503 safely stores messages in Rust backend wa_outbox until user logs in again.
     if (!isReady) {
-        if (!isInitializing && hasSavedSession()) {
-            console.log('[WA] Send requested but client not ready. Auto-initializing in background...');
-            initializeClient({ showWindow: false });
-            for (let i = 0; i < 30; i++) {
-                await new Promise(r => setTimeout(r, 500));
-                if (isReady) break;
-            }
-        }
-    }
-
-    if (!isReady) {
+        const errMsg = needsRelogin
+            ? 'Sesi WhatsApp berakhir / terlogout. Pesan disimpan ke antrian outbox — silakan klik "Buka WhatsApp Web" untuk scan QR ulang.'
+            : 'WhatsApp belum siap. Pesan disimpan ke antrian outbox tanpa me-restart browser.';
         return res.status(503).json({
             success: false,
-            error: 'WhatsApp belum siap atau sedang menghubungkan ulang. Pesan akan dicoba ulang otomatis.'
+            needs_relogin: needsRelogin,
+            state: waState,
+            error: errMsg
         });
     }
 
@@ -1746,27 +2637,58 @@ app.post('/send', async (req, res) => {
  */
 app.get('/qr', async (req, res) => {
     lastRequestTime = Date.now();
-    if (!isReady && !isInitializing && currentQR === null && !isDestroying) {
-        initializeClient();
+    // STRICTLY read-only: NEVER restart Chrome from /qr polling!
+    if (shouldAutoInitOnQr({
+        isReady,
+        isInitializing,
+        isDestroying,
+        hasQr: Boolean(currentQR || currentQRDataUrl),
+        needsRelogin,
+        hasSavedSession: hasSavedSession(),
+        lastInitAttemptAt,
+        nowMs: Date.now(),
+    })) {
+        initializeClient({ showWindow: false });
     }
-    
+
     if (isReady) {
         return res.json({
             connected: true,
+            state: 'ready',
+            needs_relogin: false,
             message: 'WhatsApp sudah terhubung, tidak perlu scan QR'
         });
     }
 
-    if (!currentQR) {
+    if (!currentQR && currentQRDataUrl) {
         return res.json({
             connected: false,
+            state: 'qr_ready',
+            needs_relogin: true,
+            reason: lastDisconnectReason,
+            qr: currentQRDataUrl,
+            message: 'Scan QR code ini menggunakan WhatsApp di HP Anda (jendela WA tetap terbuka menunggu login).'
+        });
+    }
+
+    if (!currentQR) {
+        const msg = needsRelogin
+            ? 'Sesi WhatsApp berakhir / belum login. Klik tombol "Buka WhatsApp Web" di atas untuk menampilkan QR baru (auto-restart dimatikan).'
+            : isInitializing
+                ? 'Menghubungkan WhatsApp Web, tunggu beberapa detik...'
+                : 'WhatsApp terputus. Klik "Buka WhatsApp Web" untuk menghubungkan ulang.';
+        return res.json({
+            connected: false,
+            state: waState,
+            needs_relogin: needsRelogin,
+            reason: lastDisconnectReason,
+            error: lastInitError,
             qr: null,
-            message: 'QR code belum tersedia, tunggu beberapa detik...'
+            message: msg
         });
     }
 
     try {
-        // Generate QR as base64 data URL
         const qrDataUrl = await QRCode.toDataURL(currentQR, {
             width: 300,
             margin: 2,
@@ -1775,9 +2697,11 @@ app.get('/qr', async (req, res) => {
                 light: '#ffffff'
             }
         });
-        
+
         res.json({
             connected: false,
+            state: 'qr_ready',
+            needs_relogin: needsRelogin,
             qr: qrDataUrl,
             message: 'Scan QR code ini menggunakan WhatsApp di HP Anda'
         });
@@ -1862,28 +2786,42 @@ app.get('/debug-contact', async (req, res) => {
     }
 });
 
-// Periodic background check to keep saved session connected
+// Periodic background check to recover ONLY valid non-expired sessions on transient drops
 setInterval(() => {
-    if (hasSavedSession() && !isReady && !isInitializing && currentQR === null && !isDestroying && reconnectFailures < 3) {
-        console.log('[WA] Saved session detected but client not running. Initializing in background...');
-        initializeClient();
+    if (shouldAutoInitOnWatchdog({
+        isReady,
+        isInitializing,
+        isDestroying: isDestroying || isHandlingSessionExpiry,
+        hasQr: Boolean(currentQR || currentQRDataUrl),
+        needsRelogin,
+        hasSavedSession: hasSavedSession(),
+        reconnectFailures,
+        lastInitAttemptAt,
+        nowMs: Date.now(),
+    })) {
+        console.log('[WA] Saved session detected after transient drop. Recovering once in background...');
+        initializeClient({ showWindow: false });
     }
 }, 30000);
 
 // --- Start Server ---
 app.listen(PORT, '127.0.0.1', () => {
     console.log(`\n[WA Service] Berjalan di http://localhost:${PORT}`);
-    console.log('[WA Service] Menginisialisasi WhatsApp client...\n');
-    
-    // Initialize on startup to check if we can auto-login (if unauthenticated, it will automatically shut down via QR callback)
-    initializeClient();
+    if (hasSavedSession()) {
+        console.log('[WA Service] Sesi tersimpan ditemukan. Menghubungkan di background...\n');
+        initializeClient({ showWindow: false });
+    } else {
+        needsRelogin = true;
+        waState = 'needs_relogin';
+        lastDisconnectReason = 'NO_SESSION';
+        console.log('[WA Service] Belum ada sesi login. Standby menunggu klik "Buka WhatsApp Web" (tanpa auto-restart).\n');
+    }
 });
 
 // Graceful shutdown
-process.on('SIGINT', async () => {
-    console.log('\n[WA Service] Shutting down...');
-    if (isReady) {
-        await client.destroy();
-    }
-    process.exit(0);
+process.on('SIGINT', () => {
+    gracefulExit('SIGINT');
+});
+process.on('SIGTERM', () => {
+    gracefulExit('SIGTERM');
 });

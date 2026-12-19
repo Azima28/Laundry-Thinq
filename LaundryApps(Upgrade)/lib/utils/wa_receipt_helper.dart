@@ -1,6 +1,7 @@
 import 'package:shared_preferences/shared_preferences.dart';
 import '../database/models/order_model.dart';
 import 'currency_format.dart';
+import 'receipt_payment_helper.dart';
 import 'tub_note_helper.dart';
 
 /// Helper to format and generate 100% customizable WhatsApp digital receipt messages.
@@ -17,6 +18,8 @@ class WaReceiptHelper {
       '{detail_layanan}\n'
       '---------------------------------\n'
       '*TOTAL TAGIHAN:* *{total_tagihan}*\n'
+      '*UANG BAYAR:* *{uang_bayar}*\n'
+      '*UANG KEMBALIAN:* *{uang_kembalian}*\n'
       '*STATUS PEMBAYARAN:* *{status_bayar}*\n'
       '{kupon_cuci}'
       '---------------------------------\n'
@@ -53,6 +56,8 @@ class WaReceiptHelper {
           '{detail_layanan}\n'
           '---------------------------------\n'
           '*TOTAL TAGIHAN:* *{total_tagihan}*\n'
+          '*UANG BAYAR:* *{uang_bayar}*\n'
+          '*UANG KEMBALIAN:* *{uang_kembalian}*\n'
           '*STATUS PEMBAYARAN:* *{status_bayar}*\n'
           '{kupon_cuci}'
           '---------------------------------\n'
@@ -97,11 +102,24 @@ class WaReceiptHelper {
     required bool isPaid,
     required int totalAmount,
     required int paidAmount,
+    int cashReceived = 0,
+    int changeAmount = 0,
+    bool includeBreakdown = true,
   }) {
-    if (isPaid || paidAmount >= totalAmount) {
+    final summary = ReceiptPaymentHelper.summarize(
+      totalAmount: totalAmount,
+      paidAmount: paidAmount,
+      isPaid: isPaid,
+      cashReceived: cashReceived,
+      changeAmount: changeAmount,
+    );
+    if (summary.isLunas) {
+      if (includeBreakdown && cashReceived > 0 && summary.uangKembalian > 0) {
+        return 'LUNAS (Tunai: ${formatRp(summary.uangBayar)}, Kembali: ${formatRp(summary.uangKembalian)})';
+      }
       return 'LUNAS';
-    } else if (paidAmount > 0) {
-      return 'BELUM LUNAS (DP: ${formatRp(paidAmount)}, Sisa: ${formatRp(totalAmount - paidAmount)})';
+    } else if (summary.paidAmount > 0) {
+      return 'BELUM LUNAS (DP: ${formatRp(summary.paidAmount)}, Sisa: ${formatRp(summary.sisaTagihan)})';
     } else {
       return 'BELUM LUNAS';
     }
@@ -119,15 +137,21 @@ class WaReceiptHelper {
     required int paidAmount,
     required bool isPaid,
     String? customerKuponStr,
+    int cashReceived = 0,
+    int changeAmount = 0,
   }) {
     final activeTemplate = template.trim().isNotEmpty ? template : defaultFullTemplate;
     final store = storeName.trim().isNotEmpty ? storeName.trim() : 'Smart Laundry';
     final custName = customerName.trim().isNotEmpty ? customerName.trim() : 'Pelanggan';
     final notaStr = orderId != null ? orderId.toString().replaceAll('#', '') : '0';
+    final hasUangBayarTag = activeTemplate.contains('{uang_bayar}');
     final statusBayar = formatStatusBayar(
       isPaid: isPaid,
       totalAmount: totalAmount,
       paidAmount: paidAmount,
+      cashReceived: cashReceived,
+      changeAmount: changeAmount,
+      includeBreakdown: !hasUangBayarTag,
     );
     final detailLayanan = formatDetailLayanan(items);
 
@@ -136,6 +160,14 @@ class WaReceiptHelper {
     if (customerKuponStr != null && customerKuponStr.trim().isNotEmpty) {
       kuponBlock = '---------------------------------\n*Kupon Cuci:* *${customerKuponStr.trim()}*\n';
     }
+
+    final paymentSummary = ReceiptPaymentHelper.summarize(
+      totalAmount: totalAmount,
+      paidAmount: paidAmount,
+      isPaid: isPaid,
+      cashReceived: cashReceived,
+      changeAmount: changeAmount,
+    );
 
     String result = activeTemplate
         .replaceAll('{toko}', store)
@@ -155,8 +187,14 @@ class WaReceiptHelper {
         .replaceAll('{detail_layanan}', detailLayanan)
         .replaceAll('{items}', detailLayanan)
         .replaceAll('{rincian_layanan}', detailLayanan)
-        .replaceAll('{total_tagihan}', formatRp(totalAmount))
-        .replaceAll('{total}', formatRp(totalAmount))
+        .replaceAll('{total_tagihan}', formatRp(paymentSummary.totalTagihan))
+        .replaceAll('{total}', formatRp(paymentSummary.totalTagihan))
+        .replaceAll('{uang_bayar}', formatRp(paymentSummary.uangBayar))
+        .replaceAll('{bayar}', formatRp(paymentSummary.uangBayar))
+        .replaceAll('{tunai}', formatRp(paymentSummary.uangBayar))
+        .replaceAll('{uang_kembalian}', formatRp(paymentSummary.uangKembalian))
+        .replaceAll('{kembali}', formatRp(paymentSummary.uangKembalian))
+        .replaceAll('{kembalian}', formatRp(paymentSummary.uangKembalian))
         .replaceAll('{status_bayar}', statusBayar)
         .replaceAll('{status_pembayaran}', statusBayar)
         .replaceAll('{status}', statusBayar)
@@ -187,6 +225,8 @@ class WaReceiptHelper {
       paidAmount: 38000,
       isPaid: true,
       customerKuponStr: '3 / 10 Kupon (7 lagi Gratis)',
+      cashReceived: 50000,
+      changeAmount: 12000,
     );
   }
 }

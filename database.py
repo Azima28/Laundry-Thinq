@@ -1,6 +1,7 @@
 import sqlite3
 import datetime
 import os
+import re
 from config import DB_PATH
 import base64
 
@@ -97,7 +98,10 @@ def init_db():
             status TEXT DEFAULT 'pending',
             retry_count INTEGER DEFAULT 0,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            sent_at DATETIME
+            sent_at DATETIME,
+            machine TEXT,
+            event_type TEXT,
+            order_id INTEGER
         )
     ''')
     # WhatsApp sent log (deduplication)
@@ -125,6 +129,7 @@ def init_db():
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS orders (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            customer_id INTEGER,
             customer_name TEXT NOT NULL,
             customer_phone TEXT,
             order_date TEXT NOT NULL,
@@ -273,7 +278,10 @@ def init_db():
         'stamps_used INTEGER DEFAULT 0',
         'qris_created_at TEXT',
         'qris_status TEXT DEFAULT "pending"',
-        'wa_completion_sent INTEGER DEFAULT 0'
+        'wa_completion_sent INTEGER DEFAULT 0',
+        'cash_received INTEGER DEFAULT 0',
+        'change_amount INTEGER DEFAULT 0',
+        'customer_id INTEGER'
     ]
     for col in order_loyalty_cols:
         try:
@@ -301,10 +309,19 @@ def init_db():
         except sqlite3.OperationalError:
             pass  # Column already exists
             
+    # Add metadata columns to wa_outbox if not present
+    for col in ['machine TEXT', 'event_type TEXT', 'order_id INTEGER']:
+        try:
+            cursor.execute(f"ALTER TABLE wa_outbox ADD COLUMN {col}")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
+
     # Create machines table if not present
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS machines (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            machine_type TEXT NOT NULL DEFAULT 'cuci',
             name TEXT UNIQUE NOT NULL,
             url TEXT NOT NULL,
             key TEXT NOT NULL,
@@ -314,9 +331,22 @@ def init_db():
     ''')
     conn.commit()
 
-    # Alter table if already exists to add sort_order
+    # Alter table if already exists to add sort_order and machine_type
+    for col in ["sort_order INTEGER DEFAULT 0", "machine_type TEXT DEFAULT 'cuci'"]:
+        try:
+            cursor.execute(f"ALTER TABLE machines ADD COLUMN {col}")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
+
+    # Keep machine_type aligned with key for pengering/cuci entries
     try:
-        cursor.execute("ALTER TABLE machines ADD COLUMN sort_order INTEGER DEFAULT 0")
+        cursor.execute(
+            "UPDATE machines SET machine_type = 'pengering' WHERE LOWER(key) IN ('pengering', 'kering', 'dry') AND (machine_type IS NULL OR LOWER(machine_type) != 'pengering')"
+        )
+        cursor.execute(
+            "UPDATE machines SET machine_type = 'cuci' WHERE LOWER(key) IN ('cuci', 'wash') AND (machine_type IS NULL OR machine_type = '')"
+        )
         conn.commit()
     except sqlite3.OperationalError:
         pass
@@ -722,6 +752,47 @@ def remove_active_timer(entity_id):
     except Exception as e:
         print(f"[DB] Error removing active timer: {e}")
 
+def cancel_expired_booking_usage(order_id, entity_id, customer_name=None):
+    """Revert the latest unstarted booking usage record in machine_usage_history to Cancelled."""
+    if not order_id:
+        return 0
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        norm_ent = str(entity_id or "").strip().lower().replace("_", " ")
+        cursor.execute(
+            """
+            SELECT id, machine_name FROM machine_usage_history
+            WHERE order_id = ? AND status IN ('Success', 'Sended')
+            ORDER BY id DESC
+            """,
+            (int(order_id),),
+        )
+        rows = cursor.fetchall()
+        target_id = None
+        for row_id, m_name in rows:
+            norm_m = str(m_name or "").strip().lower().replace("_", " ")
+            if not norm_ent or norm_m == norm_ent:
+                target_id = row_id
+                break
+        if target_id is not None:
+            cursor.execute(
+                """
+                UPDATE machine_usage_history
+                SET status = 'Cancelled', error_message = 'Booking expired (tidak dinyalakan dalam 5 menit)'
+                WHERE id = ?
+                """,
+                (target_id,),
+            )
+            conn.commit()
+            conn.close()
+            print(f"[DB] Cancelled expired booking usage record id={target_id} (order=#{order_id}, machine={entity_id}, cust={customer_name})")
+            return 1
+        conn.close()
+    except Exception as e:
+        print(f"[DB] Error cancelling expired booking usage for order #{order_id}: {e}")
+    return 0
+
 def get_customer_for_machine(entity_id):
     """Get customer name and phone for an active machine timer.
 
@@ -745,15 +816,22 @@ def get_customer_for_machine(entity_id):
 # WHATSAPP OUTBOX
 # ----------------------
 
-def save_wa_outbox(phone, message):
+def save_wa_outbox(phone, message, machine=None, event_type=None, order_id=None):
     """Save a pending WA message to outbox for later retry."""
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute('''
-            INSERT INTO wa_outbox (phone, message, status, created_at)
-            VALUES (?, ?, 'pending', ?)
-        ''', (encrypt_val(phone), encrypt_val(message), datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+            INSERT INTO wa_outbox (phone, message, status, created_at, machine, event_type, order_id)
+            VALUES (?, ?, 'pending', ?, ?, ?, ?)
+        ''', (
+            encrypt_val(phone),
+            encrypt_val(message),
+            datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            machine,
+            event_type,
+            int(order_id) if order_id else None,
+        ))
         conn.commit()
         conn.close()
         print(f"[DB] WA outbox saved: {phone}")
@@ -819,6 +897,28 @@ def increment_wa_outbox_retry(outbox_id):
         conn.close()
     except Exception as e:
         print(f"[DB] Error incrementing WA outbox retry: {e}")
+
+def has_pending_wa_outbox_for_order(order_id):
+    """Return True if a completion WA for this order is currently queued in wa_outbox."""
+    if not order_id:
+        return False
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT 1 FROM wa_outbox
+            WHERE order_id = ? AND event_type = 'complete' AND status = 'pending' AND retry_count < 5
+            LIMIT 1
+            """,
+            (int(order_id),),
+        )
+        found = cursor.fetchone() is not None
+        conn.close()
+        return found
+    except Exception as e:
+        print(f"[DB] Error checking pending WA outbox for order {order_id}: {e}")
+        return False
 
 # ----------------------
 # WHATSAPP SENT LOG & ORDER COMPLETION TRACKING (Deduplication)
@@ -917,15 +1017,28 @@ def is_order_wa_completion_sent(order_id):
         print(f"[DB] Error checking is_order_wa_completion_sent: {e}")
     return False
 
+def _machine_sort_key(row):
+    """Consistent sort key matching Flutter DatabaseHelper.compareMachines."""
+    name = str(row.get("name") or "")
+    nums = re.findall(r"\d+", name)
+    num_val = int(nums[-1]) if nums else 999999
+    raw_sort = row.get("sort_order")
+    try:
+        sort_val = int(raw_sort) if raw_sort is not None else 0
+    except (TypeError, ValueError):
+        sort_val = 0
+    return (sort_val, num_val, name.lower(), int(row.get("id") or 0))
+
 def get_all_machines():
     """Ambil semua daftar mesin dari tabel machines, diurutkan berdasarkan sort_order"""
     try:
         conn = get_db_connection(row_factory=True)
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM machines ORDER BY sort_order ASC, id ASC")
-        rows = cursor.fetchall()
+        rows = [dict(r) for r in cursor.fetchall()]
         conn.close()
-        return [dict(r) for r in rows]
+        rows.sort(key=_machine_sort_key)
+        return rows
     except Exception as e:
         print(f"[DB] Error fetching machines: {e}")
         return []
@@ -936,11 +1049,17 @@ def save_machine(name, url, key, machine_id=None):
         conn = get_db_connection()
         cursor = conn.cursor()
         created_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        key_lower = str(key or "").strip().lower()
+        name_lower = str(name or "").strip().lower()
+        if key_lower in ("pengering", "kering", "dry") or any(x in name_lower for x in ("pengering", "kering", "dryer", "dry")):
+            machine_type = "pengering"
+        else:
+            machine_type = "cuci"
 
         if machine_id:
             cursor.execute(
-                "UPDATE machines SET name = ?, url = ?, key = ? WHERE id = ?",
-                (name, url, key, machine_id)
+                "UPDATE machines SET name = ?, url = ?, key = ?, machine_type = ? WHERE id = ?",
+                (name, url, key, machine_type, machine_id)
             )
         else:
             # Cek apakah mesin dengan nama yang sama sudah ada
@@ -948,13 +1067,19 @@ def save_machine(name, url, key, machine_id=None):
             row = cursor.fetchone()
             if row:
                 cursor.execute(
-                    "UPDATE machines SET url = ?, key = ? WHERE name = ?",
-                    (url, key, name)
+                    "UPDATE machines SET url = ?, key = ?, machine_type = ? WHERE name = ?",
+                    (url, key, machine_type, name)
                 )
             else:
                 cursor.execute(
-                    "INSERT INTO machines (name, url, key, created_at) VALUES (?, ?, ?, ?)",
-                    (name, url, key, created_at)
+                    "SELECT COALESCE(MAX(sort_order), 0) FROM machines WHERE machine_type = ?",
+                    (machine_type,)
+                )
+                max_sort = cursor.fetchone()[0] or 0
+                next_sort = (max_sort + 1) if max_sort > 0 else 0
+                cursor.execute(
+                    "INSERT INTO machines (name, url, key, machine_type, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (name, url, key, machine_type, next_sort, created_at)
                 )
         conn.commit()
         conn.close()
@@ -984,7 +1109,7 @@ def reorder_machines(ids_list):
         for index, machine_id in enumerate(ids_list):
             cursor.execute(
                 "UPDATE machines SET sort_order = ? WHERE id = ?",
-                (index, machine_id)
+                (index + 1, machine_id)
             )
         conn.commit()
         conn.close()
@@ -996,35 +1121,31 @@ def reorder_machines(ids_list):
 def get_current_wash_sequence(phone, name):
     """Retrieve the current sequence number of the wash/dry cycle for this customer."""
     try:
-        def _normalize_phone_helper(p):
-            if not p:
-                return None
-            p = str(p).strip().replace("+", "").replace("-", "").replace(" ", "")
-            if p.startswith("0"):
-                p = "62" + p[1:]
-            if not p.startswith("62"):
-                p = "62" + p
-            return p
-
-        normalized_phone = _normalize_phone_helper(phone) if phone else None
+        import wa_bridge
+        normalized_phone = wa_bridge._normalize_phone(phone) if phone else None
 
         conn = get_db_connection()
         cursor = conn.cursor()
         
-        # Get active orders
-        cursor.execute("SELECT id, customer_phone, customer_name FROM orders WHERE LOWER(status) != 'completed'")
+        # Get active orders (newest first, excluding completed/finished/bypass/cancelled)
+        cursor.execute(
+            "SELECT id, customer_phone, customer_name FROM orders WHERE LOWER(status) NOT IN ('completed', 'finished', 'bypass clear', 'cancelled') ORDER BY id DESC"
+        )
         orders = cursor.fetchall()
         
         active_order_id = None
         for oid, ophone, oname in orders:
             dec_ophone = decrypt_val(ophone)
             dec_oname = decrypt_val(oname)
-            if dec_ophone and normalized_phone:
-                if _normalize_phone_helper(dec_ophone) == normalized_phone:
+            norm_ophone = wa_bridge._normalize_phone(dec_ophone) if dec_ophone else None
+            if norm_ophone and normalized_phone:
+                if norm_ophone == normalized_phone:
                     active_order_id = oid
                     break
-            if dec_oname and name and not normalized_phone:
-                if dec_oname.strip().lower() == name.strip().lower() and name.strip().lower() not in ("pelanggan", "guest", "", "-"):
+                # Both have valid phones and they differ -> different people with same name
+                continue
+            if dec_oname and name and (not normalized_phone or not norm_ophone):
+                if dec_oname.strip().lower() == name.strip().lower() and name.strip().lower() not in ("pelanggan", "guest", "", "-", "unknown"):
                     active_order_id = oid
                     break
                     
@@ -1032,8 +1153,11 @@ def get_current_wash_sequence(phone, name):
             conn.close()
             return 1
             
-        # Count current runs in history
-        cursor.execute("SELECT COUNT(*) FROM machine_usage_history WHERE order_id = ?", (active_order_id,))
+        # Count active/successful runs in history (exclude cancelled/failed)
+        cursor.execute(
+            "SELECT COUNT(*) FROM machine_usage_history WHERE order_id = ? AND status IN ('Success', 'Bypass Clear')",
+            (active_order_id,)
+        )
         current_runs = cursor.fetchone()[0]
 
         conn.close()
@@ -1516,7 +1640,8 @@ def calculate_order_totals(items):
 
 def create_order(customer_name, customer_phone, items, user_id=1,
                  payment_method='Tunai / Cash', paid_amount=None, is_paid=None,
-                 assigned_machine_id=None, order_date=None):
+                 assigned_machine_id=None, order_date=None,
+                 cash_received=0, change_amount=0, customer_id=None):
     """Atomically calculate, validate, and insert a new order and order_items in database."""
     calc = calculate_order_totals(items)
     total_amount = calc["total_amount"]
@@ -1552,12 +1677,13 @@ def create_order(customer_name, customer_phone, items, user_id=1,
     try:
         cursor.execute('''
             INSERT INTO orders (
-                customer_name, customer_phone, order_date, total_amount,
+                customer_id, customer_name, customer_phone, order_date, total_amount,
                 status, user_id, is_paid, paid_amount, payment_method,
-                payment_timestamp, assigned_machine_id
+                payment_timestamp, assigned_machine_id, cash_received, change_amount
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
+            customer_id,
             encrypt_val(customer_name.strip()),
             encrypt_val(customer_phone.strip() if customer_phone else ""),
             now_iso,
@@ -1568,7 +1694,9 @@ def create_order(customer_name, customer_phone, items, user_id=1,
             paid_amount,
             payment_method,
             payment_timestamp,
-            assigned_machine_id
+            assigned_machine_id,
+            int(cash_received or 0),
+            int(change_amount or 0)
         ))
         order_id = cursor.lastrowid
 
@@ -1596,6 +1724,7 @@ def create_order(customer_name, customer_phone, items, user_id=1,
 
         result_order = {
             "id": order_id,
+            "customer_id": customer_id,
             "customer_name": customer_name.strip(),
             "customer_phone": customer_phone.strip() if customer_phone else "",
             "order_date": now_iso,
@@ -1607,6 +1736,8 @@ def create_order(customer_name, customer_phone, items, user_id=1,
             "payment_method": payment_method,
             "payment_timestamp": payment_timestamp,
             "assigned_machine_id": assigned_machine_id,
+            "cash_received": int(cash_received or 0),
+            "change_amount": int(change_amount or 0),
             "items": validated_items
         }
         conn.close()
@@ -1618,7 +1749,7 @@ def create_order(customer_name, customer_phone, items, user_id=1,
         print(f"[DB] Error creating order: {e}")
         return None, str(e)
 
-def update_order_payment(order_id, paid_amount, payment_method, is_paid=None):
+def update_order_payment(order_id, paid_amount, payment_method, is_paid=None, cash_received=None, change_amount=None):
     """Atomically update order payment status."""
     try:
         conn = get_db_connection(row_factory=True)
@@ -1634,11 +1765,15 @@ def update_order_payment(order_id, paid_amount, payment_method, is_paid=None):
         is_paid_val = 1 if (is_paid is True or paid_amount >= total_amount) else 0
         now_iso = datetime.datetime.now().isoformat()
 
+        cash_rec_val = int(cash_received) if cash_received is not None else (order["cash_received"] if "cash_received" in order.keys() and order["cash_received"] is not None else 0)
+        change_amt_val = int(change_amount) if change_amount is not None else (order["change_amount"] if "change_amount" in order.keys() and order["change_amount"] is not None else 0)
+
         cursor.execute('''
             UPDATE orders
-            SET paid_amount = ?, is_paid = ?, payment_method = ?, payment_timestamp = ?
+            SET paid_amount = ?, is_paid = ?, payment_method = ?, payment_timestamp = ?,
+                cash_received = ?, change_amount = ?
             WHERE id = ?
-        ''', (paid_amount, is_paid_val, payment_method, now_iso, order_id))
+        ''', (paid_amount, is_paid_val, payment_method, now_iso, cash_rec_val, change_amt_val, order_id))
         conn.commit()
         conn.close()
         return {
@@ -1646,7 +1781,9 @@ def update_order_payment(order_id, paid_amount, payment_method, is_paid=None):
             "paid_amount": paid_amount,
             "is_paid": is_paid_val == 1,
             "payment_method": payment_method,
-            "payment_timestamp": now_iso
+            "payment_timestamp": now_iso,
+            "cash_received": cash_rec_val,
+            "change_amount": change_amt_val
         }, None
     except Exception as e:
         return None, str(e)

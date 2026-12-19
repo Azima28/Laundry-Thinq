@@ -58,3 +58,10 @@ smartlife/
 prototype_*.py
 snapshot.json
 
+# Rust build artifacts & prototype scratch folders
+backend_rust/target/
+*.pdb
+smart_laundry_clone_rust/
+smart_laundry_rust/
+LaundryApps(Upgrade)/android/.kotlin/
+

@@ -160,20 +160,49 @@ class UserRepository {
     }
   }
 
-  Future<bool> changePassword(int userId, String newPassword, {String oldPassword = ''}) async {
+  Future<bool> changePassword(
+    int userId,
+    String newPassword, {
+    String oldPassword = '',
+    bool isAdminOverride = false,
+  }) async {
+    if (newPassword.trim().isEmpty) return false;
+
+    bool backendReached = false;
     try {
-      if (oldPassword.isNotEmpty) {
-        final res = await _statusService.changePasswordBackend(
-          userId: userId,
-          oldPassword: oldPassword,
-          newPassword: newPassword,
-        );
-        if (res['success'] == true) return true;
+      final res = await _statusService.changePasswordBackend(
+        userId: userId,
+        oldPassword: oldPassword,
+        newPassword: newPassword,
+        isAdminOverride: isAdminOverride || oldPassword.isEmpty,
+      );
+      backendReached = res['reached_backend'] == true;
+      if (res['success'] == true) return true;
+      // CRITICAL: Never fall through to local plaintext overwrite when backend explicitly rejected oldPassword!
+      if (backendReached) {
+        return false;
       }
     } catch (_) {}
 
+    // Offline-only local fallback: require matching oldPassword unless explicit admin override.
     try {
       final db = await _databaseHelper.database;
+      final existing = await db.query(
+        'users',
+        where: 'id = ?',
+        whereArgs: [userId],
+        limit: 1,
+      );
+      if (existing.isEmpty) return false;
+
+      if (!isAdminOverride && oldPassword.isNotEmpty) {
+        final stored = existing.first['password']?.toString() ?? '';
+        // If password is PBKDF2-hashed, refuse unverified offline change rather than bypassing auth.
+        if (stored.startsWith('pbkdf2:') || stored != oldPassword) {
+          return false;
+        }
+      }
+
       final rowsAffected = await db.update(
         'users',
         {'password': newPassword},

@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:laundry_apps/database/models/user_model.dart';
 import 'package:laundry_apps/utils/revenue_lock_manager.dart';
 
@@ -7,12 +8,13 @@ void main() {
     late RevenueLockManager manager;
 
     setUp(() {
+      SharedPreferences.setMockInitialValues({});
       manager = RevenueLockManager.instance;
-      manager.reset();
+      manager.resetForTesting();
     });
 
     tearDown(() {
-      manager.reset();
+      manager.resetForTesting();
     });
 
     test('Admin user always sees revenue without unlocking', () {
@@ -102,6 +104,60 @@ void main() {
         manager.formatWithLabel('Kas Masuk: ', 100000, user: cashierUser),
         'Kas Masuk: Rp 100.000',
       );
+    });
+
+    test('Disabling revenue lock reveals all totals for kasir, persists across logout/restart, and re-enabling locks again', () async {
+      final cashierUser = UserModel(
+        id: 5,
+        username: 'kasir_rina',
+        password: 'password123',
+        role: 'user',
+      );
+
+      int notifyCount = 0;
+      void listener() => notifyCount++;
+      manager.isUnlockedNotifier.addListener(listener);
+      addTearDown(() => manager.isUnlockedNotifier.removeListener(listener));
+
+      // Default: enabled -> locked for kasir
+      expect(manager.isLockEnabled, isTrue);
+      expect(manager.isRevenueVisible(cashierUser), isFalse);
+      expect(manager.formatRevenue(150000, user: cashierUser), 'Rp •••••• 🔒');
+
+      // Admin turns lock feature OFF
+      await manager.setLockEnabled(false);
+      expect(manager.isLockEnabled, isFalse);
+      expect(manager.isUnlocked, isFalse, reason: 'session unlock stays clean when global lock is disabled');
+      expect(notifyCount, greaterThan(0), reason: 'screens listening to isUnlockedNotifier must rebuild');
+      expect(manager.isRevenueVisible(cashierUser), isTrue);
+      expect(manager.formatRevenue(150000, user: cashierUser), 'Rp 150.000');
+      expect(
+        manager.formatOrderCountWithOmzet(3, 150000, user: cashierUser),
+        '3 Nota (Rp 150.000)',
+      );
+      expect(
+        manager.formatWithLabel('Kas Masuk: ', 150000, user: cashierUser),
+        'Kas Masuk: Rp 150.000',
+      );
+
+      // Logout (reset) must preserve admin-configured disabled setting
+      manager.reset();
+      expect(manager.isLockEnabled, isFalse);
+      expect(manager.isRevenueVisible(cashierUser), isTrue);
+
+      // Fresh startup via initFromPrefs restores persisted disabled setting
+      manager.resetForTesting();
+      expect(manager.isLockEnabled, isTrue);
+      final prefs = await SharedPreferences.getInstance();
+      manager.initFromPrefs(prefs);
+      expect(manager.isLockEnabled, isFalse);
+      expect(manager.isRevenueVisible(cashierUser), isTrue);
+
+      // Admin turns lock feature back ON -> immediately masked again
+      await manager.setLockEnabled(true);
+      expect(manager.isLockEnabled, isTrue);
+      expect(manager.isRevenueVisible(cashierUser), isFalse);
+      expect(manager.formatRevenue(150000, user: cashierUser), 'Rp •••••• 🔒');
     });
   });
 }

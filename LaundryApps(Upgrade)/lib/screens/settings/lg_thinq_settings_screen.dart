@@ -4,7 +4,6 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:laundry_apps/database/models/database_helper.dart';
-import 'package:laundry_apps/database/models/machine_model.dart';
 import 'package:laundry_apps/services/backend_services_manager.dart';
 import 'package:laundry_apps/services/machine_status_service.dart';
 
@@ -27,11 +26,12 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
 
   bool _isLoading = false;
   bool _isConnected = false;
-  String _apiBaseUrl = 'http://localhost:5001/';
+  String _apiBaseUrl = 'http://127.0.0.1:5001/';
   int _washerDurationMinutes = 40;
 
   List<Map<String, dynamic>> _machinesList = [];
   bool _isMachinesLoading = false;
+  bool _isReordering = false;
   List<Map<String, dynamic>> _scannedThinqDevices = [];
   bool _isScanningThinq = false;
   String _selectedCategoryFilter = 'all'; // 'all', 'cuci', 'pengering'
@@ -43,7 +43,6 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
   @override
   void initState() {
     super.initState();
-    _loadMachines();
     _loadBaseUrlAndStatus();
   }
 
@@ -65,59 +64,15 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
     setState(() {
       _apiBaseUrl = baseUrl.endsWith('/') ? baseUrl : '$baseUrl/';
     });
+    _loadMachines();
     _fetchStatus();
   }
 
   Future<void> _autoDetectAndRegisterMachines() async {
-    try {
-      final response = await http.get(Uri.parse('${_apiBaseUrl}api/lg/devices')).timeout(const Duration(seconds: 5));
-      if (response.statusCode == 200) {
-        final data = json.decode(response.body);
-        final List<dynamic> devices = data['devices'] ?? [];
-        if (devices.isNotEmpty) {
-          final db = DatabaseHelper.instance;
-          final List<MachineModel> existingMachines = await db.getAllMachines();
-          final Set<String> existingUrls = existingMachines.map((m) => m.url).toSet();
-
-          int addedCount = 0;
-          for (var devName in devices) {
-            final String targetName = devName.toString().replaceAll(' ', '_');
-            if (!existingUrls.contains(targetName)) {
-              final String displayName = targetName.replaceAll('_', ' ');
-              final String nameLower = displayName.toLowerCase();
-              String key = 'cuci';
-              if (nameLower.contains('dryer') ||
-                  nameLower.contains('pengering') ||
-                  nameLower.contains('dry') ||
-                  nameLower.contains('drying') ||
-                  nameLower.contains('kering')) {
-                key = 'pengering';
-              }
-
-              final newMachine = MachineModel(
-                name: displayName,
-                url: targetName,
-                key: key,
-                createdAt: DateTime.now(),
-              );
-              await db.insertMachine(newMachine);
-              addedCount++;
-            }
-          }
-
-          if (addedCount > 0) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text('Auto-detect: Berhasil mendaftarkan $addedCount mesin baru ke database kasir.'),
-                backgroundColor: Colors.green,
-              ),
-            );
-          }
-        }
-      }
-    } catch (e) {
-      debugPrint('[LgThinqSettings] Gagal auto-detect mesin: $e');
-    }
+    // Backend `discover_thinq_devices` already performs official deviceType + immutable
+    // external_id sync via `sync_thinq_machines_with_conn`; never insert raw rows directly
+    // into Flutter SQLite or we risk duplicating user-renamed machines.
+    await _loadMachines();
   }
 
   Future<void> _fetchStatus() async {
@@ -377,20 +332,43 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
     );
   }
 
+  bool _isDryerMachine(Map<String, dynamic> m) {
+    final mType = (m['machine_type'] ?? '').toString().toLowerCase();
+    final key = (m['key'] ?? '').toString().toLowerCase();
+    return mType == 'pengering' || key == 'pengering';
+  }
+
   Future<void> _loadMachines() async {
     setState(() => _isMachinesLoading = true);
     try {
-      final response = await http.get(Uri.parse('${_apiBaseUrl}api/machines')).timeout(const Duration(seconds: 10));
-      if (response.statusCode == 200) {
-        final List<dynamic> data = json.decode(response.body);
-        setState(() {
-          _machinesList = List<Map<String, dynamic>>.from(data);
-        });
+      bool loadedFromApi = false;
+      try {
+        final response = await http.get(Uri.parse('${_apiBaseUrl}api/machines')).timeout(const Duration(seconds: 10));
+        if (response.statusCode == 200) {
+          final List<dynamic> data = json.decode(response.body);
+          if (mounted) {
+            setState(() {
+              _machinesList = List<Map<String, dynamic>>.from(data);
+            });
+          }
+          loadedFromApi = true;
+        }
+      } catch (e) {
+        debugPrint('[LgThinqSettings] Gagal memuat mesin dari API, fallback ke DB lokal: $e');
+      }
+
+      if (!loadedFromApi) {
+        final localMachines = await DatabaseHelper.instance.getAllMachines();
+        if (mounted) {
+          setState(() {
+            _machinesList = localMachines.map((m) => m.toMap()).toList();
+          });
+        }
       }
     } catch (e) {
-      debugPrint('[LgThinqSettings] Gagal memuat mesin: $e');
+      debugPrint('[LgThinqSettings] Gagal memuat mesin dari DB lokal: $e');
     } finally {
-      setState(() => _isMachinesLoading = false);
+      if (mounted) setState(() => _isMachinesLoading = false);
     }
   }
 
@@ -400,27 +378,94 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
       final response = await http.get(Uri.parse('${_apiBaseUrl}api/thinq/discover')).timeout(const Duration(seconds: 25));
       if (response.statusCode == 200) {
         final List<dynamic> data = json.decode(response.body);
-        setState(() {
-          _scannedThinqDevices = List<Map<String, dynamic>>.from(data);
-        });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Berhasil memindai ${data.length} perangkat LG ThinQ.'), backgroundColor: Colors.green),
-        );
+        if (mounted) {
+          setState(() {
+            _scannedThinqDevices = List<Map<String, dynamic>>.from(data);
+            _isConnected = true;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Berhasil memindai ${data.length} perangkat LG ThinQ.'), backgroundColor: Colors.green),
+          );
+        }
+        await _loadMachines();
+        MachineStatusService.instance.pollNow();
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Gagal memindai perangkat LG ThinQ. Cek kredensial Anda.'), backgroundColor: Colors.red),
-        );
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Gagal memindai perangkat LG ThinQ. Cek kredensial Anda.'), backgroundColor: Colors.red),
+          );
+        }
       }
     } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error memindai: $e'), backgroundColor: Colors.red),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error memindai: $e'), backgroundColor: Colors.red),
+        );
+      }
     } finally {
-      setState(() => _isScanningThinq = false);
+      if (mounted) setState(() => _isScanningThinq = false);
     }
   }
 
-  Future<void> _saveMachine(String name, String url, String key, {int? id}) async {
+  String _thinqIdOf(dynamic d) =>
+      (d is Map ? (d['deviceId'] ?? d['id'] ?? '') : '').toString().trim();
+
+  String _thinqAliasOf(dynamic d) =>
+      (d is Map ? (d['alias'] ?? d['name'] ?? '') : '').toString().trim();
+
+  String _thinqTypeOf(dynamic d) =>
+      (d is Map ? (d['deviceType'] ?? d['device_type'] ?? '') : '').toString().trim();
+
+  String _tail4(String id) =>
+      id.length > 4 ? id.substring(id.length - 4) : id;
+
+  String _thinqDropdownKey(dynamic d) {
+    final id = _thinqIdOf(d);
+    if (id.isNotEmpty) return id;
+    return _thinqAliasOf(d).replaceAll(' ', '_');
+  }
+
+  Set<String> _duplicateThinqAliases() {
+    final counts = <String, int>{};
+    for (final d in _scannedThinqDevices) {
+      final a = _thinqAliasOf(d).toLowerCase();
+      if (a.isEmpty) continue;
+      counts[a] = (counts[a] ?? 0) + 1;
+    }
+    return counts.entries.where((e) => e.value > 1).map((e) => e.key).toSet();
+  }
+
+  String _thinqDropdownLabel(dynamic d, Set<String> dupAliases) {
+    final alias = _thinqAliasOf(d).isNotEmpty ? _thinqAliasOf(d) : 'Perangkat LG';
+    final devType = _thinqTypeOf(d);
+    final id = _thinqIdOf(d);
+    final isDup = dupAliases.contains(alias.toLowerCase());
+    final typePart = devType.isNotEmpty ? devType : 'ThinQ';
+    if (id.isEmpty) return '$alias ($typePart)';
+    return isDup
+        ? '$alias ($typePart • ID: ...${_tail4(id)}) [DUPLIKAT]'
+        : '$alias ($typePart • ID: ...${_tail4(id)})';
+  }
+
+  String _machineProvider(Map<String, dynamic> m) {
+    final prov = (m['provider'] ?? '').toString().toLowerCase().trim();
+    final extId = (m['external_id'] ?? '').toString().trim();
+    final url = (m['url'] ?? '-').toString().trim();
+    if (prov == 'lg_thinq') return 'lg_thinq';
+    if (prov == 'tuya') return 'tuya';
+    if ((url.isEmpty || url == '-') && extId.isEmpty) return 'manual';
+    if (_isDryerMachine(m) && prov != 'lg_thinq') return 'tuya';
+    return 'lg_thinq';
+  }
+
+  Future<void> _saveMachine(
+    String name,
+    String url,
+    String key, {
+    int? id,
+    String? provider,
+    String? externalId,
+  }) async {
     setState(() => _isMachinesLoading = true);
     try {
       final response = await http.post(
@@ -431,26 +476,41 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
           'url': url,
           'key': key,
           if (id != null) 'id': id,
+          if (provider != null) 'provider': provider,
+          if (externalId != null) 'external_id': externalId,
         }),
       ).timeout(const Duration(seconds: 10));
 
       if (response.statusCode == 200) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Mesin berhasil disimpan.'), backgroundColor: Colors.green),
-        );
-        _loadMachines();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Mesin berhasil disimpan.'), backgroundColor: Colors.green),
+          );
+        }
+        await _loadMachines();
+        MachineStatusService.instance.pollNow();
       } else {
-        final err = json.decode(response.body)['error'] ?? 'Gagal menyimpan';
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error: $err'), backgroundColor: Colors.red),
-        );
+        String err = 'Gagal menyimpan (HTTP ${response.statusCode})';
+        try {
+          final parsed = json.decode(response.body);
+          if (parsed is Map && parsed['error'] != null) {
+            err = parsed['error'].toString();
+          }
+        } catch (_) {}
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Error: $err'), backgroundColor: Colors.red),
+          );
+        }
       }
     } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),
+        );
+      }
     } finally {
-      setState(() => _isMachinesLoading = false);
+      if (mounted) setState(() => _isMachinesLoading = false);
     }
   }
 
@@ -462,21 +522,35 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
       ).timeout(const Duration(seconds: 10));
 
       if (response.statusCode == 200) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Mesin berhasil dihapus.'), backgroundColor: Colors.green),
-        );
-        _loadMachines();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Mesin berhasil dihapus.'), backgroundColor: Colors.green),
+          );
+        }
+        await _loadMachines();
+        MachineStatusService.instance.pollNow();
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Gagal menghapus mesin.'), backgroundColor: Colors.red),
-        );
+        String err = 'Gagal menghapus mesin (HTTP ${response.statusCode}).';
+        try {
+          final parsed = json.decode(response.body);
+          if (parsed is Map && parsed['error'] != null) {
+            err = parsed['error'].toString();
+          }
+        } catch (_) {}
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(err), backgroundColor: Colors.red),
+          );
+        }
       }
     } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),
+        );
+      }
     } finally {
-      setState(() => _isMachinesLoading = false);
+      if (mounted) setState(() => _isMachinesLoading = false);
     }
   }
 
@@ -484,364 +558,631 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
     final nameCtrl = TextEditingController();
     String key = _selectedCategoryFilter == 'pengering' ? 'pengering' : 'cuci';
     String source = 'manual'; // 'manual' or 'thinq'
-    String? selectedThinqId;
-
-    final Set<String> usedUrls = _machinesList.map((m) => m['url'].toString()).toSet();
-    final availableThinq = _scannedThinqDevices.where((d) {
-      final String alias = d['alias'].toString();
-      return !usedUrls.contains(alias);
-    }).toList();
+    String? selectedThinqKey;
+    String? autoFilledName;
+    bool submitting = false;
 
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (context, setModalState) => AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Text('Tambah Mesin Baru', style: TextStyle(fontWeight: FontWeight.bold)),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (source == 'manual') ...[
+        builder: (context, setModalState) {
+          final dupAliases = _duplicateThinqAliases();
+          final usedExtIds = _machinesList
+              .map((m) => (m['external_id'] ?? '').toString().trim())
+              .where((s) => s.isNotEmpty)
+              .toSet();
+          final usedLegacyUrls = _machinesList
+              .where((m) => (m['external_id'] ?? '').toString().trim().isEmpty)
+              .map((m) => (m['url'] ?? '').toString().replaceAll(' ', '_').toLowerCase())
+              .where((s) => s.isNotEmpty && s != '-')
+              .toSet();
+          final seenDropKeys = <String>{};
+          final availableThinq = _scannedThinqDevices.where((d) {
+            final dId = _thinqIdOf(d);
+            final aliasNorm = _thinqAliasOf(d).replaceAll(' ', '_').toLowerCase();
+            if (dId.isNotEmpty && usedExtIds.contains(dId)) return false;
+            if (dId.isEmpty && usedLegacyUrls.contains(aliasNorm)) return false;
+            if (dId.isNotEmpty &&
+                usedLegacyUrls.contains(aliasNorm) &&
+                !dupAliases.contains(_thinqAliasOf(d).toLowerCase())) {
+              return false;
+            }
+            return seenDropKeys.add(_thinqDropdownKey(d));
+          }).toList();
+
+          return AlertDialog(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            title: const Text('Tambah Mesin Baru', style: TextStyle(fontWeight: FontWeight.bold)),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
                   TextField(
                     controller: nameCtrl,
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       labelText: 'Nama Mesin (Kasir UI)',
-                      hintText: 'e.g. Mesin Cuci A',
-                      border: OutlineInputBorder(),
+                      hintText: source == 'manual'
+                          ? 'e.g. Mesin Cuci A'
+                          : 'Kosongkan untuk pakai nama perangkat LG',
+                      border: const OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: 16),
-                ],
-                DropdownButtonFormField<String>(
-                  value: key,
-                  decoration: const InputDecoration(
-                    labelText: 'Jenis Mesin',
-                    border: OutlineInputBorder(),
+                  DropdownButtonFormField<String>(
+                    value: key,
+                    decoration: const InputDecoration(
+                      labelText: 'Jenis Mesin',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: const [
+                      DropdownMenuItem(value: 'cuci', child: Text('Mesin Cuci')),
+                      DropdownMenuItem(value: 'pengering', child: Text('Mesin Pengering')),
+                    ],
+                    onChanged: (val) {
+                      if (val != null) {
+                        setModalState(() => key = val);
+                      }
+                    },
                   ),
-                  items: const [
-                    DropdownMenuItem(value: 'cuci', child: Text('Mesin Cuci')),
-                    DropdownMenuItem(value: 'pengering', child: Text('Mesin Pengering')),
-                  ],
-                  onChanged: (val) {
-                    if (val != null) {
-                      setModalState(() => key = val);
-                    }
-                  },
-                ),
-                const SizedBox(height: 16),
-                const Text('Sumber Integrasi:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF475569))),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(
-                      child: RadioListTile<String>(
-                        title: const Text('Manual', style: TextStyle(fontSize: 12)),
-                        value: 'manual',
-                        groupValue: source,
-                        contentPadding: EdgeInsets.zero,
-                        onChanged: (val) {
-                          if (val != null) {
-                            setModalState(() => source = val);
-                          }
-                        },
-                      ),
-                    ),
-                    Expanded(
-                      child: RadioListTile<String>(
-                        title: const Text('LG ThinQ', style: TextStyle(fontSize: 12)),
-                        value: 'thinq',
-                        groupValue: source,
-                        contentPadding: EdgeInsets.zero,
-                        onChanged: (val) {
-                          if (val != null) {
-                            setModalState(() => source = val);
-                          }
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-                if (source == 'thinq') ...[
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 16),
+                  const Text('Sumber Integrasi:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF475569))),
+                  const SizedBox(height: 8),
                   Row(
                     children: [
                       Expanded(
-                        child: _isScanningThinq
-                            ? const Center(child: CircularProgressIndicator())
-                            : ElevatedButton.icon(
-                                onPressed: () async {
-                                  await _scanThinqDevices();
-                                  setModalState(() {});
-                                },
-                                icon: const Icon(Icons.refresh_rounded, color: Colors.white, size: 16),
-                                label: const Text('Pindai LG ThinQ', style: TextStyle(color: Colors.white, fontSize: 12)),
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: lgeColor,
-                                  padding: const EdgeInsets.symmetric(vertical: 12),
-                                ),
-                              ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  availableThinq.isEmpty
-                      ? const Text(
-                          'Semua perangkat LG ThinQ yang terpindai sudah dipetakan.',
-                          style: TextStyle(fontSize: 11, color: Colors.orange, fontStyle: FontStyle.italic),
-                        )
-                      : DropdownButtonFormField<String>(
-                          value: selectedThinqId,
-                          decoration: const InputDecoration(
-                            labelText: 'Pilih Perangkat LG ThinQ',
-                            border: OutlineInputBorder(),
-                          ),
-                          items: availableThinq.map((d) {
-                            return DropdownMenuItem<String>(
-                              value: d['alias'].toString(),
-                              child: Text('${d['alias']} (${d['deviceType']})', style: const TextStyle(fontSize: 12)),
-                            );
-                          }).toList(),
+                        child: RadioListTile<String>(
+                          title: const Text('Manual', style: TextStyle(fontSize: 12)),
+                          value: 'manual',
+                          groupValue: source,
+                          contentPadding: EdgeInsets.zero,
                           onChanged: (val) {
                             if (val != null) {
-                              setModalState(() => selectedThinqId = val);
+                              setModalState(() => source = val);
                             }
                           },
                         ),
+                      ),
+                      Expanded(
+                        child: RadioListTile<String>(
+                          title: const Text('LG ThinQ', style: TextStyle(fontSize: 12)),
+                          value: 'thinq',
+                          groupValue: source,
+                          contentPadding: EdgeInsets.zero,
+                          onChanged: (val) {
+                            if (val != null) {
+                              setModalState(() => source = val);
+                            }
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (source == 'thinq') ...[
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _isScanningThinq
+                              ? const Center(child: CircularProgressIndicator())
+                              : ElevatedButton.icon(
+                                  onPressed: () async {
+                                    setModalState(() {});
+                                    await _scanThinqDevices();
+                                    if (ctx.mounted) setModalState(() {});
+                                  },
+                                  icon: const Icon(Icons.refresh_rounded, color: Colors.white, size: 16),
+                                  label: const Text('Pindai LG ThinQ', style: TextStyle(color: Colors.white, fontSize: 12)),
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: lgeColor,
+                                    padding: const EdgeInsets.symmetric(vertical: 12),
+                                  ),
+                                ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    availableThinq.isEmpty
+                        ? Text(
+                            _scannedThinqDevices.isEmpty
+                                ? 'Klik tombol "Pindai LG ThinQ" di atas untuk mengambil daftar perangkat.'
+                                : 'Semua perangkat LG ThinQ yang terpindai sudah dipetakan.',
+                            style: const TextStyle(fontSize: 11, color: Colors.orange, fontStyle: FontStyle.italic),
+                          )
+                        : DropdownButtonFormField<String>(
+                            value: availableThinq.any((d) => _thinqDropdownKey(d) == selectedThinqKey)
+                                ? selectedThinqKey
+                                : null,
+                            isExpanded: true,
+                            decoration: const InputDecoration(
+                              labelText: 'Pilih Perangkat LG ThinQ',
+                              border: OutlineInputBorder(),
+                            ),
+                            items: availableThinq.map((d) {
+                              return DropdownMenuItem<String>(
+                                value: _thinqDropdownKey(d),
+                                child: Text(
+                                  _thinqDropdownLabel(d, dupAliases),
+                                  style: const TextStyle(fontSize: 12),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              );
+                            }).toList(),
+                            onChanged: (val) {
+                              if (val != null) {
+                                setModalState(() {
+                                  selectedThinqKey = val;
+                                  for (final d in availableThinq) {
+                                    if (_thinqDropdownKey(d) == val) {
+                                      final alias = _thinqAliasOf(d);
+                                      final devId = _thinqIdOf(d);
+                                      final isDup = dupAliases.contains(alias.toLowerCase());
+                                      final suggested = (isDup && devId.isNotEmpty)
+                                          ? '$alias (${_tail4(devId)})'
+                                          : alias;
+                                      final curText = nameCtrl.text.trim();
+                                      if (curText.isEmpty || curText == autoFilledName) {
+                                        nameCtrl.text = suggested;
+                                        autoFilledName = suggested;
+                                      }
+                                      final dt = _thinqTypeOf(d).toLowerCase();
+                                      if (dt.contains('dryer')) {
+                                        key = 'pengering';
+                                      } else if (dt.contains('washer')) {
+                                        key = 'cuci';
+                                      }
+                                      break;
+                                    }
+                                  }
+                                });
+                              }
+                            },
+                          ),
+                  ],
                 ],
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Batal'),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: primaryColor,
               ),
-              onPressed: () {
-                String name = '';
-                if (source == 'manual') {
-                  name = nameCtrl.text.trim();
-                  if (name.isEmpty) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Nama mesin wajib diisi')),
-                    );
-                    return;
-                  }
-                } else {
-                  if (selectedThinqId == null) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Harap pilih perangkat LG ThinQ')),
-                    );
-                    return;
-                  }
-                  dynamic matchingThinq;
-                  for (final d in availableThinq) {
-                    if (d['alias'].toString() == selectedThinqId) {
-                      matchingThinq = d;
-                      break;
-                    }
-                  }
-                  name = matchingThinq != null ? matchingThinq['alias'].toString() : selectedThinqId!.replaceAll('_', ' ');
-                }
-                final url = (source == 'thinq' && selectedThinqId != null) ? selectedThinqId! : '-';
-                _saveMachine(name, url, key);
-                Navigator.pop(ctx);
-              },
-              child: const Text('Simpan', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
             ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Batal'),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: primaryColor,
+                ),
+                onPressed: () {
+                  if (submitting) return;
+                  if (source == 'manual') {
+                    final name = nameCtrl.text.trim();
+                    if (name.isEmpty) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Nama mesin wajib diisi')),
+                      );
+                      return;
+                    }
+                    final dup = _machinesList.any(
+                      (m) =>
+                          MachineStatusService.canonicalKey((m['name'] ?? '').toString()) ==
+                          MachineStatusService.canonicalKey(name),
+                    );
+                    if (dup) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text('Nama "$name" sudah digunakan oleh mesin lain')),
+                      );
+                      return;
+                    }
+                    submitting = true;
+                    _saveMachine(name, '-', key, provider: 'manual', externalId: '');
+                  } else {
+                    if (selectedThinqKey == null || selectedThinqKey!.isEmpty) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Harap pilih perangkat LG ThinQ')),
+                      );
+                      return;
+                    }
+                    dynamic matchingThinq;
+                    for (final d in availableThinq) {
+                      if (_thinqDropdownKey(d) == selectedThinqKey) {
+                        matchingThinq = d;
+                        break;
+                      }
+                    }
+                    final alias = matchingThinq != null ? _thinqAliasOf(matchingThinq) : selectedThinqKey!;
+                    final devId = _thinqIdOf(matchingThinq);
+                    final isDup = dupAliases.contains(alias.toLowerCase());
+                    final typedName = nameCtrl.text.trim();
+                    final finalName = typedName.isNotEmpty
+                        ? typedName
+                        : (isDup && devId.isNotEmpty ? '$alias (${_tail4(devId)})' : alias);
+                    final dup = _machinesList.any(
+                      (m) =>
+                          MachineStatusService.canonicalKey((m['name'] ?? '').toString()) ==
+                          MachineStatusService.canonicalKey(finalName),
+                    );
+                    if (dup) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text('Nama "$finalName" sudah digunakan oleh mesin lain')),
+                      );
+                      return;
+                    }
+                    final baseUrl = alias.replaceAll(' ', '_');
+                    final finalUrl = (isDup && devId.isNotEmpty)
+                        ? '${baseUrl}_${_tail4(devId)}'
+                        : baseUrl;
+                    submitting = true;
+                    _saveMachine(
+                      finalName,
+                      finalUrl,
+                      key,
+                      provider: 'lg_thinq',
+                      externalId: devId.isNotEmpty ? devId : null,
+                    );
+                  }
+                  Navigator.pop(ctx);
+                },
+                child: const Text('Simpan', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
 
   void _showEditMachineDialog(Map<String, dynamic> machine) {
-    final nameCtrl = TextEditingController(text: machine['name']);
+    final nameCtrl = TextEditingController(text: (machine['name'] ?? '').toString());
     final int id = machine['id'] as int;
-    String key = machine['key'] ?? 'cuci';
-    final initialUrl = machine['url'].toString();
-    String source = initialUrl == '-' ? 'manual' : 'thinq';
-    String? selectedThinqId = initialUrl == '-' ? null : initialUrl;
-
-    final Set<String> usedUrls = _machinesList
-        .where((m) => m['id'] != id)
-        .map((m) => m['url'].toString())
-        .toSet();
-    final availableThinq = _scannedThinqDevices.where((d) {
-      final String alias = d['alias'].toString();
-      return !usedUrls.contains(alias) || alias == initialUrl;
-    }).toList();
+    String key = (machine['key'] ?? machine['machine_type'] ?? 'cuci').toString().toLowerCase();
+    if (key != 'cuci' && key != 'pengering') {
+      key = _isDryerMachine(machine) ? 'pengering' : 'cuci';
+    }
+    final initialUrl = (machine['url'] ?? '-').toString();
+    final initialExtId = (machine['external_id'] ?? '').toString().trim();
+    final initialProv = _machineProvider(machine);
+    final bool initiallyTuya = initialProv == 'tuya';
+    final bool initiallyThinq = initialProv == 'lg_thinq';
+    String source = initiallyTuya ? 'tuya' : (initiallyThinq ? 'thinq' : 'manual');
+    String? selectedThinqKey = initiallyThinq
+        ? (initialExtId.isNotEmpty ? initialExtId : initialUrl)
+        : null;
+    bool submitting = false;
 
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (context, setModalState) => AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Text('Edit Mesin', style: TextStyle(fontWeight: FontWeight.bold)),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (source == 'manual') ...[
+        builder: (context, setModalState) {
+          final dupAliases = _duplicateThinqAliases();
+          final usedExtIds = _machinesList
+              .where((m) => m['id'] != id)
+              .map((m) => (m['external_id'] ?? '').toString().trim())
+              .where((s) => s.isNotEmpty)
+              .toSet();
+          final usedLegacyUrls = _machinesList
+              .where((m) => m['id'] != id && (m['external_id'] ?? '').toString().trim().isEmpty)
+              .map((m) => (m['url'] ?? '').toString().replaceAll(' ', '_').toLowerCase())
+              .where((s) => s.isNotEmpty && s != '-')
+              .toSet();
+
+          final seenEditKeys = <String>{};
+          final availableThinq = _scannedThinqDevices.where((d) {
+            final dId = _thinqIdOf(d);
+            final aliasNorm = _thinqAliasOf(d).replaceAll(' ', '_').toLowerCase();
+            final isCurrentByExt = initialExtId.isNotEmpty && dId == initialExtId;
+            if (isCurrentByExt) return seenEditKeys.add(_thinqDropdownKey(d));
+            // NEVER allow a legacy row to steal a device_id already owned by another machine!
+            if (dId.isNotEmpty && usedExtIds.contains(dId)) return false;
+            final isCurrentLegacy = initialExtId.isEmpty &&
+                initialUrl != '-' &&
+                aliasNorm == initialUrl.replaceAll(' ', '_').toLowerCase();
+            if (isCurrentLegacy) return seenEditKeys.add(_thinqDropdownKey(d));
+            if (dId.isEmpty && usedLegacyUrls.contains(aliasNorm)) return false;
+            if (dId.isNotEmpty &&
+                usedLegacyUrls.contains(aliasNorm) &&
+                !dupAliases.contains(_thinqAliasOf(d).toLowerCase())) {
+              return false;
+            }
+            return seenEditKeys.add(_thinqDropdownKey(d));
+          }).toList();
+
+          final List<DropdownMenuItem<String>> dropdownItems = availableThinq.map((d) {
+            return DropdownMenuItem<String>(
+              value: _thinqDropdownKey(d),
+              child: Text(
+                _thinqDropdownLabel(d, dupAliases),
+                style: const TextStyle(fontSize: 12),
+                overflow: TextOverflow.ellipsis,
+              ),
+            );
+          }).toList();
+
+          // Always keep current LG ThinQ mapping selectable even before scanning!
+          if (initiallyThinq) {
+            String? matchedCurrentKey;
+            for (final d in availableThinq) {
+              final dId = _thinqIdOf(d);
+              final aliasNorm = _thinqAliasOf(d).replaceAll(' ', '_').toLowerCase();
+              if ((initialExtId.isNotEmpty && dId == initialExtId) ||
+                  (initialExtId.isEmpty && aliasNorm == initialUrl.replaceAll(' ', '_').toLowerCase())) {
+                matchedCurrentKey = _thinqDropdownKey(d);
+                break;
+              }
+            }
+            if (matchedCurrentKey == null) {
+              final fallbackKey = initialExtId.isNotEmpty ? initialExtId : initialUrl;
+              final label = initialExtId.isNotEmpty
+                  ? '$initialUrl (ID: ...${_tail4(initialExtId)} • Aktif)'
+                  : '$initialUrl (Pemetaan aktif saat ini)';
+              dropdownItems.insert(
+                0,
+                DropdownMenuItem<String>(
+                  value: fallbackKey,
+                  child: Text(
+                    label,
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              );
+              selectedThinqKey ??= fallbackKey;
+            } else if (selectedThinqKey == initialUrl || selectedThinqKey == initialExtId || selectedThinqKey == null) {
+              selectedThinqKey = matchedCurrentKey;
+            }
+          }
+
+          return AlertDialog(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            title: const Text('Edit Mesin', style: TextStyle(fontWeight: FontWeight.bold)),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
                   TextField(
                     controller: nameCtrl,
                     decoration: const InputDecoration(
                       labelText: 'Nama Mesin (Kasir UI)',
-                      hintText: 'e.g. Mesin Cuci A',
+                      helperText: 'Mengubah nama tidak memutus koneksi LG ThinQ / Bardi Tuya.',
                       border: OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: 16),
-                ],
-                DropdownButtonFormField<String>(
-                  value: key,
-                  decoration: const InputDecoration(
-                    labelText: 'Jenis Mesin',
-                    border: OutlineInputBorder(),
-                  ),
-                  items: const [
-                    DropdownMenuItem(value: 'cuci', child: Text('Mesin Cuci')),
-                    DropdownMenuItem(value: 'pengering', child: Text('Mesin Pengering')),
-                  ],
-                  onChanged: (val) {
-                    if (val != null) {
-                      setModalState(() => key = val);
-                    }
-                  },
-                ),
-                const SizedBox(height: 16),
-                const Text('Sumber Integrasi:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF475569))),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(
-                      child: RadioListTile<String>(
-                        title: const Text('Manual', style: TextStyle(fontSize: 12)),
-                        value: 'manual',
-                        groupValue: source,
-                        contentPadding: EdgeInsets.zero,
-                        onChanged: (val) {
-                          if (val != null) {
-                            setModalState(() => source = val);
-                          }
-                        },
-                      ),
+                  DropdownButtonFormField<String>(
+                    value: key,
+                    decoration: const InputDecoration(
+                      labelText: 'Jenis Mesin',
+                      border: OutlineInputBorder(),
                     ),
-                    Expanded(
-                      child: RadioListTile<String>(
-                        title: const Text('LG ThinQ', style: TextStyle(fontSize: 12)),
-                        value: 'thinq',
-                        groupValue: source,
-                        contentPadding: EdgeInsets.zero,
-                        onChanged: (val) {
-                          if (val != null) {
-                            setModalState(() => source = val);
-                          }
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-                if (source == 'thinq') ...[
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _isScanningThinq
-                            ? const Center(child: CircularProgressIndicator())
-                            : ElevatedButton.icon(
-                                onPressed: () async {
-                                  await _scanThinqDevices();
-                                  setModalState(() {});
-                                },
-                                icon: const Icon(Icons.refresh_rounded, color: Colors.white, size: 16),
-                                label: const Text('Pindai LG ThinQ', style: TextStyle(color: Colors.white, fontSize: 12)),
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: lgeColor,
-                                  padding: const EdgeInsets.symmetric(vertical: 12),
-                                ),
-                              ),
-                      ),
+                    items: const [
+                      DropdownMenuItem(value: 'cuci', child: Text('Mesin Cuci')),
+                      DropdownMenuItem(value: 'pengering', child: Text('Mesin Pengering')),
                     ],
-                  ),
-                  const SizedBox(height: 12),
-                  availableThinq.isEmpty
-                      ? const Text(
-                          'Semua perangkat LG ThinQ yang terpindai sudah dipetakan.',
-                          style: TextStyle(fontSize: 11, color: Colors.orange, fontStyle: FontStyle.italic),
-                        )
-                      : DropdownButtonFormField<String>(
-                          value: (availableThinq.any((d) => d['alias'].toString() == selectedThinqId)) ? selectedThinqId : null,
-                          decoration: const InputDecoration(
-                            labelText: 'Pilih Perangkat LG ThinQ',
-                            border: OutlineInputBorder(),
-                          ),
-                          items: availableThinq.map((d) {
-                            return DropdownMenuItem<String>(
-                              value: d['alias'].toString(),
-                              child: Text('${d['alias']} (${d['deviceType']})', style: const TextStyle(fontSize: 12)),
-                            );
-                          }).toList(),
-                          onChanged: (val) {
+                    onChanged: initiallyTuya
+                        ? null
+                        : (val) {
                             if (val != null) {
-                              setModalState(() => selectedThinqId = val);
+                              setModalState(() => key = val);
                             }
                           },
-                          hint: const Text('Pilih Perangkat ThinQ (Pindai jika kosong)', style: TextStyle(fontSize: 12)),
+                  ),
+                  const SizedBox(height: 16),
+                  if (initiallyTuya) ...[
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFFF7ED),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0xFFFED7AA)),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.power_rounded, color: Color(0xFFFF5500), size: 18),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              'Terhubung ke Bardi Tuya (${initialExtId.isNotEmpty ? "ID: ...${_tail4(initialExtId)}" : initialUrl}). Ubah nama di sini tetap menjaga koneksi Tuya, atau atur stopkontak di menu Bardi Tuya.',
+                              style: const TextStyle(fontSize: 11.5, color: Color(0xFF9A3412)),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ] else ...[
+                    const Text('Sumber Integrasi:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF475569))),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: RadioListTile<String>(
+                            title: const Text('Manual', style: TextStyle(fontSize: 12)),
+                            value: 'manual',
+                            groupValue: source,
+                            contentPadding: EdgeInsets.zero,
+                            onChanged: (val) {
+                              if (val != null) {
+                                setModalState(() => source = val);
+                              }
+                            },
+                          ),
                         ),
+                        Expanded(
+                          child: RadioListTile<String>(
+                            title: const Text('LG ThinQ', style: TextStyle(fontSize: 12)),
+                            value: 'thinq',
+                            groupValue: source,
+                            contentPadding: EdgeInsets.zero,
+                            onChanged: (val) {
+                              if (val != null) {
+                                setModalState(() => source = val);
+                              }
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (source == 'thinq') ...[
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _isScanningThinq
+                                ? const Center(child: CircularProgressIndicator())
+                                : ElevatedButton.icon(
+                                    onPressed: () async {
+                                      setModalState(() {});
+                                      await _scanThinqDevices();
+                                      if (ctx.mounted) setModalState(() {});
+                                    },
+                                    icon: const Icon(Icons.refresh_rounded, color: Colors.white, size: 16),
+                                    label: const Text('Pindai LG ThinQ', style: TextStyle(color: Colors.white, fontSize: 12)),
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: lgeColor,
+                                      padding: const EdgeInsets.symmetric(vertical: 12),
+                                    ),
+                                  ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      dropdownItems.isEmpty
+                          ? const Text(
+                              'Belum ada perangkat LG ThinQ tersedia. Klik "Pindai LG ThinQ" di atas untuk memilih perangkat.',
+                              style: TextStyle(fontSize: 11, color: Colors.orange, fontStyle: FontStyle.italic),
+                            )
+                          : DropdownButtonFormField<String>(
+                              value: dropdownItems.any((it) => it.value == selectedThinqKey)
+                                  ? selectedThinqKey
+                                  : null,
+                              isExpanded: true,
+                              decoration: const InputDecoration(
+                                labelText: 'Perangkat LG ThinQ Terhubung',
+                                border: OutlineInputBorder(),
+                              ),
+                              items: dropdownItems,
+                              onChanged: (val) {
+                                if (val != null) {
+                                  setModalState(() => selectedThinqKey = val);
+                                }
+                              },
+                            ),
+                      if (initiallyThinq && _scannedThinqDevices.isEmpty) ...[
+                        const SizedBox(height: 8),
+                        const Text(
+                          'Pemetaan saat ini dipertahankan. Anda bisa langsung mengubah nama mesin, atau klik Pindai jika ingin mengganti perangkat LG.',
+                          style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                        ),
+                      ],
+                    ],
+                  ],
                 ],
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Batal'),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: primaryColor,
               ),
-              onPressed: () {
-                String name = '';
-                if (source == 'manual') {
-                  name = nameCtrl.text.trim();
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Batal'),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: primaryColor,
+                ),
+                onPressed: () {
+                  if (submitting) return;
+                  final name = nameCtrl.text.trim();
                   if (name.isEmpty) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(content: Text('Nama mesin wajib diisi')),
                     );
                     return;
                   }
-                } else {
-                  if (selectedThinqId == null) {
+                  final dup = _machinesList.any(
+                    (m) =>
+                        m['id'] != id &&
+                        MachineStatusService.canonicalKey((m['name'] ?? '').toString()) ==
+                            MachineStatusService.canonicalKey(name),
+                  );
+                  if (dup) {
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Harap pilih perangkat LG ThinQ')),
+                      SnackBar(content: Text('Nama "$name" sudah digunakan oleh mesin lain')),
                     );
                     return;
                   }
-                  dynamic matchingThinq;
-                  for (final d in availableThinq) {
-                    if (d['alias'].toString() == selectedThinqId) {
-                      matchingThinq = d;
-                      break;
+
+                  if (initiallyTuya) {
+                    submitting = true;
+                    _saveMachine(
+                      name,
+                      initialUrl,
+                      key,
+                      id: id,
+                      provider: 'tuya',
+                      externalId: initialExtId.isNotEmpty ? initialExtId : null,
+                    );
+                  } else if (source == 'manual') {
+                    submitting = true;
+                    _saveMachine(
+                      name,
+                      '-',
+                      key,
+                      id: id,
+                      provider: 'manual',
+                      externalId: '',
+                    );
+                  } else {
+                    if (selectedThinqKey == null || selectedThinqKey!.isEmpty) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Harap pilih perangkat LG ThinQ')),
+                      );
+                      return;
+                    }
+                    dynamic matchingThinq;
+                    for (final d in availableThinq) {
+                      if (_thinqDropdownKey(d) == selectedThinqKey) {
+                        matchingThinq = d;
+                        break;
+                      }
+                    }
+                    submitting = true;
+                    if (matchingThinq != null) {
+                      final alias = _thinqAliasOf(matchingThinq);
+                      final devId = _thinqIdOf(matchingThinq);
+                      final keepingSame = (initialExtId.isNotEmpty && devId == initialExtId) ||
+                          (initialExtId.isEmpty &&
+                              selectedThinqKey!.toLowerCase() == initialUrl.replaceAll(' ', '_').toLowerCase());
+                      final finalUrl = keepingSame
+                          ? initialUrl
+                          : ((dupAliases.contains(alias.toLowerCase()) && devId.isNotEmpty)
+                              ? '${alias.replaceAll(' ', '_')}_${_tail4(devId)}'
+                              : alias.replaceAll(' ', '_'));
+                      _saveMachine(
+                        name,
+                        finalUrl,
+                        key,
+                        id: id,
+                        provider: 'lg_thinq',
+                        externalId: devId.isNotEmpty
+                            ? devId
+                            : (initialExtId.isNotEmpty ? initialExtId : null),
+                      );
+                    } else {
+                      // Rename-only edit preserving active LG ThinQ mapping verbatim.
+                      _saveMachine(
+                        name,
+                        initialUrl,
+                        key,
+                        id: id,
+                        provider: 'lg_thinq',
+                        externalId: initialExtId.isNotEmpty ? initialExtId : null,
+                      );
                     }
                   }
-                  name = matchingThinq != null ? matchingThinq['alias'].toString() : selectedThinqId!.replaceAll('_', ' ');
-                }
-                final url = (source == 'thinq' && selectedThinqId != null) ? selectedThinqId! : '-';
-                _saveMachine(name, url, key, id: machine['id'] as int);
-                Navigator.pop(ctx);
-              },
-              child: const Text('Simpan', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-            ),
-          ],
-        ),
+                  Navigator.pop(ctx);
+                },
+                child: const Text('Simpan', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -1158,8 +1499,8 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
 
   Widget _buildMachineMappingTab() {
     final filteredMachines = _machinesList.where((m) {
-      if (_selectedCategoryFilter == 'cuci') return m['key'] != 'pengering';
-      if (_selectedCategoryFilter == 'pengering') return m['key'] == 'pengering';
+      if (_selectedCategoryFilter == 'cuci') return !_isDryerMachine(m);
+      if (_selectedCategoryFilter == 'pengering') return _isDryerMachine(m);
       return true;
     }).toList();
 
@@ -1227,7 +1568,7 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
               const SizedBox(width: 8),
               _buildCategoryTab(
                 label: 'Mesin Cuci',
-                count: _machinesList.where((m) => m['key'] != 'pengering').length,
+                count: _machinesList.where((m) => !_isDryerMachine(m)).length,
                 keyName: 'cuci',
                 icon: Icons.local_laundry_service_rounded,
                 activeColor: const Color(0xFF2563EB),
@@ -1235,7 +1576,7 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
               const SizedBox(width: 8),
               _buildCategoryTab(
                 label: 'Mesin Pengering',
-                count: _machinesList.where((m) => m['key'] == 'pengering').length,
+                count: _machinesList.where((m) => _isDryerMachine(m)).length,
                 keyName: 'pengering',
                 icon: Icons.wb_sunny_rounded,
                 activeColor: const Color(0xFFEA580C),
@@ -1296,10 +1637,24 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
                           final id = m['id'] as int;
                           final name = m['name'].toString();
                           final url = m['url'].toString();
-                          final key = m['key'].toString();
-                          final isManual = url == '-';
+                          final extId = (m['external_id'] ?? '').toString().trim();
+                          final prov = _machineProvider(m);
+                          final isManual = prov == 'manual';
+                          final isTuya = prov == 'tuya';
+                          final badgeColor = isManual
+                              ? Colors.grey[700]!
+                              : (isTuya ? const Color(0xFFFF5500) : lgeColor);
+                          final badgeLabel = isManual
+                              ? 'MANUAL'
+                              : (isTuya ? 'BARDI TUYA' : 'LG THINQ');
 
                           final origIndex = _machinesList.indexOf(m);
+                          final prevTargetIndex = index > 0
+                              ? _machinesList.indexOf(filteredMachines[index - 1])
+                              : -1;
+                          final nextTargetIndex = index < filteredMachines.length - 1
+                              ? _machinesList.indexOf(filteredMachines[index + 1])
+                              : -1;
 
                           return Container(
                             key: ValueKey(id),
@@ -1317,8 +1672,8 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
                                       icon: const Icon(Icons.arrow_upward_rounded, size: 16, color: Colors.blueGrey),
                                       padding: EdgeInsets.zero,
                                       constraints: const BoxConstraints(),
-                                      onPressed: origIndex > 0
-                                          ? () => _moveMachine(origIndex, origIndex - 1)
+                                      onPressed: index > 0 && origIndex >= 0 && prevTargetIndex >= 0
+                                          ? () => _moveMachine(origIndex, prevTargetIndex)
                                           : null,
                                       tooltip: 'Pindahkan ke atas',
                                     ),
@@ -1327,8 +1682,8 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
                                       icon: const Icon(Icons.arrow_downward_rounded, size: 16, color: Colors.blueGrey),
                                       padding: EdgeInsets.zero,
                                       constraints: const BoxConstraints(),
-                                      onPressed: origIndex < _machinesList.length - 1
-                                          ? () => _moveMachine(origIndex, origIndex + 1)
+                                      onPressed: index < filteredMachines.length - 1 && origIndex >= 0 && nextTargetIndex >= 0
+                                          ? () => _moveMachine(origIndex, nextTargetIndex)
                                           : null,
                                       tooltip: 'Pindahkan ke bawah',
                                     ),
@@ -1344,12 +1699,12 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
                                   child: Row(
                                     children: [
                                       Icon(
-                                        key == 'cuci' ? Icons.local_laundry_service_rounded : Icons.wb_sunny_rounded,
+                                        !_isDryerMachine(m) ? Icons.local_laundry_service_rounded : Icons.wb_sunny_rounded,
                                         size: 14,
-                                        color: key == 'cuci' ? Colors.blue : Colors.orange,
+                                        color: !_isDryerMachine(m) ? Colors.blue : Colors.orange,
                                       ),
                                       const SizedBox(width: 6),
-                                      Text(key == 'cuci' ? 'Cuci' : 'Pengering', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500)),
+                                      Text(!_isDryerMachine(m) ? 'Cuci' : 'Pengering', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500)),
                                     ],
                                   ),
                                 ),
@@ -1360,16 +1715,16 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
                                     child: Container(
                                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                                       decoration: BoxDecoration(
-                                        color: isManual ? Colors.grey[100] : lgeColor.withOpacity(0.06),
+                                        color: isManual ? Colors.grey[100] : badgeColor.withOpacity(0.06),
                                         borderRadius: BorderRadius.circular(12),
-                                        border: Border.all(color: isManual ? Colors.grey[300]! : lgeColor.withOpacity(0.2)),
+                                        border: Border.all(color: isManual ? Colors.grey[300]! : badgeColor.withOpacity(0.2)),
                                       ),
                                       child: Text(
-                                        isManual ? 'MANUAL' : 'LG THINQ',
+                                        badgeLabel,
                                         style: TextStyle(
                                           fontSize: 10,
                                           fontWeight: FontWeight.bold,
-                                          color: isManual ? Colors.grey[700] : lgeColor,
+                                          color: badgeColor,
                                         ),
                                       ),
                                     ),
@@ -1378,12 +1733,15 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
                                 Expanded(
                                   flex: 7,
                                   child: Text(
-                                    isManual ? '—' : url,
+                                    isManual
+                                        ? '—'
+                                        : (extId.isNotEmpty ? '$url  •  ID: ...${_tail4(extId)}' : url),
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: isManual ? Colors.grey[400] : const Color(0xFF334155),
                                       fontStyle: isManual ? FontStyle.italic : FontStyle.normal,
                                     ),
+                                    overflow: TextOverflow.ellipsis,
                                   ),
                                 ),
                                 Expanded(
@@ -1434,24 +1792,52 @@ class _LgThinqSettingsScreenState extends State<LgThinqSettingsScreen> {
   }
 
   Future<void> _moveMachine(int oldIndex, int newIndex) async {
-    setState(() {
-      final item = _machinesList.removeAt(oldIndex);
-      _machinesList.insert(newIndex, item);
-    });
-
-    // Kirim urutan baru ke backend API
-    final List<int> idsList = _machinesList.map((m) => m['id'] as int).toList();
+    if (_isReordering ||
+        oldIndex < 0 ||
+        newIndex < 0 ||
+        oldIndex >= _machinesList.length ||
+        newIndex >= _machinesList.length ||
+        oldIndex == newIndex) {
+      return;
+    }
+    _isReordering = true;
     try {
-      final response = await http.post(
-        Uri.parse('${_apiBaseUrl}api/machines/reorder'),
-        headers: {'Content-Type': 'application/json'},
-        body: json.encode({'ids': idsList}),
-      );
-      if (response.statusCode != 200) {
-        debugPrint('[LgThinqSettings] Gagal menyimpan susunan urutan mesin.');
+      setState(() {
+        final temp = _machinesList[oldIndex];
+        _machinesList[oldIndex] = _machinesList[newIndex];
+        _machinesList[newIndex] = temp;
+      });
+
+      final List<int> idsList = _machinesList
+          .map((m) => m['id'])
+          .whereType<int>()
+          .toList();
+
+      // 1. Simpan langsung ke SQLite lokal (single source of truth) dan bersihkan override lama
+      try {
+        await DatabaseHelper.instance.reorderMachines(idsList);
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove('machines_order_cuci');
+        await prefs.remove('machines_order_pengering');
+      } catch (e) {
+        debugPrint('[LgThinqSettings] Error menyimpan urutan lokal SQLite: $e');
       }
-    } catch (e) {
-      debugPrint('[LgThinqSettings] Error menyimpan susunan urutan: $e');
+
+      // 2. Sinkronkan juga ke backend API agar cache perangkat ikut diperbarui
+      try {
+        final response = await http.post(
+          Uri.parse('${_apiBaseUrl}api/machines/reorder'),
+          headers: {'Content-Type': 'application/json'},
+          body: json.encode({'ids': idsList}),
+        ).timeout(const Duration(seconds: 5));
+        if (response.statusCode != 200) {
+          debugPrint('[LgThinqSettings] Gagal menyinkronkan susunan urutan mesin ke API.');
+        }
+      } catch (e) {
+        debugPrint('[LgThinqSettings] Error menyinkronkan susunan urutan ke API: $e');
+      }
+    } finally {
+      _isReordering = false;
     }
   }
 }

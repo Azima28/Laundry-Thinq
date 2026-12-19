@@ -69,6 +69,7 @@ class _RestockScreenState extends State<RestockScreen> {
   Future<void> _showRestockDialog(TransactionModel item) async {
     final TextEditingController quantityController = TextEditingController(text: '10');
     int addedAmount = 10;
+    bool isSaving = false;
     final int currentStock = item.stock ?? 0;
 
     Color stockBadgeBg;
@@ -280,31 +281,37 @@ class _RestockScreenState extends State<RestockScreen> {
                 child: const Text('Batal', style: TextStyle(fontWeight: FontWeight.w700)),
               ),
               ElevatedButton.icon(
-                onPressed: addedAmount <= 0
+                onPressed: (addedAmount <= 0 || isSaving)
                     ? null
                     : () async {
-                        final success = await _repository.increaseStock(
-                          item.id!,
-                          addedAmount,
-                          userId: _currentUserId,
-                          userName: _currentUserName,
-                          notes: 'Restock Manual Inventaris',
-                        );
-                        if (context.mounted) {
-                          Navigator.pop(context);
-                          if (success) {
-                            _loadItems();
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                backgroundColor: const Color(0xFF15803D),
-                                content: Text('Stok "${item.nama}" berhasil ditambah +$addedAmount pcs.'),
-                              ),
-                            );
-                          } else {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(backgroundColor: Color(0xFFDC2626), content: Text('Gagal memperbarui stok.')),
-                            );
+                        isSaving = true;
+                        setDialogState(() {});
+                        try {
+                          final success = await _repository.increaseStock(
+                            item.id!,
+                            addedAmount,
+                            userId: _currentUserId,
+                            userName: _currentUserName,
+                            notes: 'Restock Manual Inventaris',
+                          );
+                          if (context.mounted) {
+                            Navigator.pop(context);
+                            if (success) {
+                              _loadItems();
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  backgroundColor: const Color(0xFF15803D),
+                                  content: Text('Stok "${item.nama}" berhasil ditambah +$addedAmount pcs.'),
+                                ),
+                              );
+                            } else {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(backgroundColor: Color(0xFFDC2626), content: Text('Gagal memperbarui stok.')),
+                              );
+                            }
                           }
+                        } finally {
+                          isSaving = false;
                         }
                       },
                 style: ElevatedButton.styleFrom(

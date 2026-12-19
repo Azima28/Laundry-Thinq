@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:laundry_apps/database/models/database_helper.dart';
 import 'package:laundry_apps/services/backend_services_manager.dart';
 import 'package:laundry_apps/services/machine_status_service.dart';
 
@@ -21,7 +22,7 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
 
   bool _isLoading = false;
   bool _isConnected = false;
-  String _apiBaseUrl = 'http://localhost:5001/';
+  String _apiBaseUrl = 'http://127.0.0.1:5001/';
 
   // Dryer runtime settings
   int _dryerDurationMinutes = 45;
@@ -30,8 +31,10 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
   List<dynamic> _scannedPlugs = [];
   bool _isScanning = false;
 
+  List<Map<String, dynamic>> _allMachinesList = [];
   List<Map<String, dynamic>> _dryerMachinesList = [];
   bool _isMachinesLoading = false;
+  bool _isReordering = false;
 
   final Color primaryColor = const Color(0xFF4E80EE);
   final Color tuyaColor = const Color(0xFFFF5500); // Orange Tuya
@@ -59,7 +62,29 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
       _apiBaseUrl = baseUrl.endsWith('/') ? baseUrl : '$baseUrl/';
     });
     await _fetchCredentialsAndStatus();
+    await _loadSavedPlugs();
     await _loadDryerMachines();
+  }
+
+  Future<void> _loadSavedPlugs() async {
+    try {
+      final response = await http
+          .get(Uri.parse('${_apiBaseUrl}api/tuya/devices'))
+          .timeout(const Duration(seconds: 5));
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body);
+        final List<dynamic> devices = (data is Map && data['devices'] is List)
+            ? List<dynamic>.from(data['devices'] as List)
+            : [];
+        if (mounted && devices.isNotEmpty) {
+          setState(() {
+            _scannedPlugs = devices;
+          });
+        }
+      }
+    } catch (e) {
+      debugPrint('[BardiTuyaSettings] Error loading saved plugs: $e');
+    }
   }
 
   Future<void> _fetchCredentialsAndStatus() async {
@@ -96,17 +121,15 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
       _dryerDurationMinutes = parsed > 0 ? parsed : 45;
     });
     try {
+      // Only send operational dryer fields so backend preserves existing Cloud credentials & regional endpoint.
+      final payload = <String, dynamic>{
+        'dryer_duration_minutes': _dryerDurationMinutes,
+        'dryer_always_on': _dryerAlwaysOn,
+      };
       final response = await http.post(
         Uri.parse('${_apiBaseUrl}api/tuya/settings'),
         headers: {'Content-Type': 'application/json'},
-        body: json.encode({
-          'access_id': _accessIdCtrl.text.trim(),
-          'access_secret': _accessSecretCtrl.text.trim(),
-          'app_uid': _appUidCtrl.text.trim(),
-          'endpoint': _endpointCtrl.text.trim(),
-          'dryer_duration_minutes': _dryerDurationMinutes,
-          'dryer_always_on': _dryerAlwaysOn,
-        }),
+        body: json.encode(payload),
       ).timeout(const Duration(seconds: 5));
 
       if (response.statusCode == 200) {
@@ -128,22 +151,49 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
     }
   }
 
+  bool _isDryerMachine(Map<String, dynamic> m) {
+    final prov = (m['provider'] ?? '').toString().toLowerCase().trim();
+    if (prov == 'lg_thinq') return false;
+    final mType = (m['machine_type'] ?? '').toString().toLowerCase();
+    final key = (m['key'] ?? '').toString().toLowerCase();
+    return mType == 'pengering' || key == 'pengering';
+  }
+
   Future<void> _loadDryerMachines() async {
     setState(() => _isMachinesLoading = true);
     try {
-      final response = await http.get(Uri.parse('${_apiBaseUrl}api/machines')).timeout(const Duration(seconds: 10));
-      if (response.statusCode == 200) {
-        final List<dynamic> data = json.decode(response.body);
-        setState(() {
-          _dryerMachinesList = List<Map<String, dynamic>>.from(data)
-              .where((m) => m['key'] == 'pengering')
-              .toList();
-        });
+      bool loadedFromApi = false;
+      try {
+        final response = await http.get(Uri.parse('${_apiBaseUrl}api/machines')).timeout(const Duration(seconds: 10));
+        if (response.statusCode == 200) {
+          final List<dynamic> data = json.decode(response.body);
+          if (mounted) {
+            final all = List<Map<String, dynamic>>.from(data);
+            setState(() {
+              _allMachinesList = all;
+              _dryerMachinesList = all.where(_isDryerMachine).toList();
+            });
+          }
+          loadedFromApi = true;
+        }
+      } catch (e) {
+        debugPrint('[BardiTuyaSettings] Error loading dryer machines from API, fallback ke DB lokal: $e');
+      }
+
+      if (!loadedFromApi) {
+        final localAll = await DatabaseHelper.instance.getAllMachines();
+        if (mounted) {
+          final allMaps = localAll.map((m) => m.toMap()).toList();
+          setState(() {
+            _allMachinesList = allMaps;
+            _dryerMachinesList = allMaps.where(_isDryerMachine).toList();
+          });
+        }
       }
     } catch (e) {
-      debugPrint('[BardiTuyaSettings] Error loading dryer machines: $e');
+      debugPrint('[BardiTuyaSettings] Error loading dryer machines from local DB: $e');
     } finally {
-      setState(() => _isMachinesLoading = false);
+      if (mounted) setState(() => _isMachinesLoading = false);
     }
   }
 
@@ -182,6 +232,7 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
         final data = json.decode(response.body);
         if (data['success'] == true) {
           setState(() => _isConnected = true);
+          MachineStatusService.instance.pollNow();
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text('Kredensial Tuya Bardi berhasil disimpan.'),
@@ -247,17 +298,20 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
 
       if (response.statusCode == 200 && data != null && data['success'] == true) {
         final List<dynamic> devices = data['devices'] ?? [];
-        setState(() {
-          _scannedPlugs = devices;
-        });
-
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Berhasil mensinkronkan ${devices.length} stopkontak Bardi (kategori cz).'),
-            backgroundColor: Colors.green,
-          ),
-        );
+        if (mounted) {
+          setState(() {
+            _scannedPlugs = devices;
+            _isConnected = true;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Berhasil mensinkronkan ${devices.length} stopkontak Bardi (kategori cz).'),
+              backgroundColor: Colors.green,
+            ),
+          );
+        }
         await _loadDryerMachines();
+        MachineStatusService.instance.pollNow();
       } else {
         final errorMsg = (data is Map && data['error'] != null)
             ? data['error']
@@ -281,7 +335,14 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
     }
   }
 
-  Future<void> _saveMachine(String name, String url, String key, {int? id}) async {
+  Future<void> _saveMachine(
+    String name,
+    String url,
+    String key, {
+    int? id,
+    String? provider,
+    String? externalId,
+  }) async {
     setState(() => _isMachinesLoading = true);
     try {
       final response = await http.post(
@@ -292,26 +353,41 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
           'url': url,
           'key': key,
           if (id != null) 'id': id,
+          if (provider != null) 'provider': provider,
+          if (externalId != null) 'external_id': externalId,
         }),
       ).timeout(const Duration(seconds: 10));
 
       if (response.statusCode == 200) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Mesin pengering berhasil disimpan.'), backgroundColor: Colors.green),
-        );
-        _loadDryerMachines();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Mesin pengering berhasil disimpan.'), backgroundColor: Colors.green),
+          );
+        }
+        await _loadDryerMachines();
+        MachineStatusService.instance.pollNow();
       } else {
-        final err = json.decode(response.body)['error'] ?? 'Gagal menyimpan';
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error: $err'), backgroundColor: Colors.red),
-        );
+        String err = 'Gagal menyimpan (HTTP ${response.statusCode})';
+        try {
+          final parsed = json.decode(response.body);
+          if (parsed is Map && parsed['error'] != null) {
+            err = parsed['error'].toString();
+          }
+        } catch (_) {}
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Error: $err'), backgroundColor: Colors.red),
+          );
+        }
       }
     } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),
+        );
+      }
     } finally {
-      setState(() => _isMachinesLoading = false);
+      if (mounted) setState(() => _isMachinesLoading = false);
     }
   }
 
@@ -323,67 +399,167 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
       ).timeout(const Duration(seconds: 10));
 
       if (response.statusCode == 200) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Mesin pengering berhasil dihapus.'), backgroundColor: Colors.green),
-        );
-        _loadDryerMachines();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Mesin pengering berhasil dihapus.'), backgroundColor: Colors.green),
+          );
+        }
+        await _loadDryerMachines();
+        MachineStatusService.instance.pollNow();
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Gagal menghapus mesin pengering.'), backgroundColor: Colors.red),
-        );
+        String err = 'Gagal menghapus mesin pengering (HTTP ${response.statusCode}).';
+        try {
+          final parsed = json.decode(response.body);
+          if (parsed is Map && parsed['error'] != null) {
+            err = parsed['error'].toString();
+          }
+        } catch (_) {}
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(err), backgroundColor: Colors.red),
+          );
+        }
       }
     } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),
+        );
+      }
     } finally {
-      setState(() => _isMachinesLoading = false);
+      if (mounted) setState(() => _isMachinesLoading = false);
     }
   }
 
   Future<void> _moveMachine(int oldIndex, int newIndex) async {
-    setState(() {
-      final item = _dryerMachinesList.removeAt(oldIndex);
-      _dryerMachinesList.insert(newIndex, item);
-    });
-
+    if (_isReordering ||
+        oldIndex < 0 ||
+        newIndex < 0 ||
+        oldIndex >= _dryerMachinesList.length ||
+        newIndex >= _dryerMachinesList.length ||
+        oldIndex == newIndex) {
+      return;
+    }
+    _isReordering = true;
     try {
-      final response = await http.get(Uri.parse('${_apiBaseUrl}api/machines')).timeout(const Duration(seconds: 5));
-      if (response.statusCode == 200) {
-        final List<dynamic> all = json.decode(response.body);
-        final washMachines = all.where((m) => m['key'] != 'pengering').toList();
-        
-        final List<int> idsList = [];
-        idsList.addAll(washMachines.map((m) => m['id'] as int));
-        idsList.addAll(_dryerMachinesList.map((m) => m['id'] as int));
+      setState(() {
+        final item = _dryerMachinesList.removeAt(oldIndex);
+        _dryerMachinesList.insert(newIndex, item);
+      });
 
+      final List<int> idsList = [];
+      try {
+        // Pertahankan urutan semua mesin non-Tuya/non-pengering-Bardi (mesin cuci + pengering LG ThinQ)
+        final allLocal = await DatabaseHelper.instance.getAllMachines();
+        for (final m in allLocal) {
+          if (!_isDryerMachine(m.toMap()) && m.id != null) {
+            idsList.add(m.id!);
+          }
+        }
+        idsList.addAll(_dryerMachinesList.map((m) => m['id']).whereType<int>());
+
+        await DatabaseHelper.instance.reorderMachines(idsList);
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove('machines_order_cuci');
+        await prefs.remove('machines_order_pengering');
+      } catch (e) {
+        debugPrint('[BardiTuyaSettings] Error menyimpan susunan urutan ke SQLite: $e');
+      }
+
+      if (idsList.isEmpty) return;
+      try {
         final reorderResponse = await http.post(
           Uri.parse('${_apiBaseUrl}api/machines/reorder'),
           headers: {'Content-Type': 'application/json'},
           body: json.encode({'ids': idsList}),
-        );
-        
+        ).timeout(const Duration(seconds: 5));
+
         if (reorderResponse.statusCode != 200) {
-          debugPrint('[BardiTuyaSettings] Gagal menyimpan susunan urutan mesin.');
+          debugPrint('[BardiTuyaSettings] Gagal menyinkronkan susunan urutan mesin ke API.');
         }
+      } catch (e) {
+        debugPrint('[BardiTuyaSettings] Error menyinkronkan susunan urutan ke API: $e');
       }
-    } catch (e) {
-      debugPrint('[BardiTuyaSettings] Error menyimpan susunan urutan: $e');
+    } finally {
+      _isReordering = false;
     }
+  }
+
+  String _plugIdOf(dynamic d) =>
+      (d is Map ? (d['id'] ?? d['device_id'] ?? '') : '').toString().trim();
+
+  String _plugTail4(String id) =>
+      id.length > 4 ? id.substring(id.length - 4) : id;
+
+  String _shortPlugId(String id) => id.length > 10
+      ? '${id.substring(0, 6)}...${id.substring(id.length - 4)}'
+      : id;
+
+  bool _isDryerManual(Map<String, dynamic> m) {
+    final prov = (m['provider'] ?? '').toString().toLowerCase().trim();
+    final extId = (m['external_id'] ?? '').toString().trim();
+    final url = (m['url'] ?? '-').toString().trim();
+    return prov != 'tuya' && extId.isEmpty && (url.isEmpty || url == '-');
+  }
+
+  Set<String> _duplicatePlugNames() {
+    final counts = <String, int>{};
+    for (final d in _scannedPlugs) {
+      final key = ((d['name'] ?? '').toString().trim().toLowerCase());
+      if (key.isEmpty) continue;
+      counts[key] = (counts[key] ?? 0) + 1;
+    }
+    return counts.entries.where((e) => e.value > 1).map((e) => e.key).toSet();
+  }
+
+  String _plugKeyForDropdown(dynamic d) {
+    final id = _plugIdOf(d);
+    if (id.isNotEmpty) return id;
+    return (d['name'] ?? '').toString().replaceAll(' ', '_');
+  }
+
+  String _plugDropdownLabel(dynamic d, Set<String> dupNames) {
+    final name = (d['name'] ?? 'Bardi Smartplug').toString();
+    final id = _plugIdOf(d);
+    if (id.isEmpty) return name;
+    final isDup = dupNames.contains(name.trim().toLowerCase());
+    return isDup
+        ? '$name (ID: ...${_plugTail4(id)}) [DUPLIKAT]'
+        : '$name (ID: ...${_plugTail4(id)})';
   }
 
   void _showAddMachineDialog() {
     final nameCtrl = TextEditingController();
-    String source = 'manual'; 
-    String? selectedTuyaId;
+    String source = 'manual';
+    String? selectedPlugKey;
+    final dupNames = _duplicatePlugNames();
 
-    final Set<String> usedUrls = _dryerMachinesList.map((m) => m['url'].toString()).toSet();
+    final usedExtIds = _dryerMachinesList
+        .map((m) => (m['external_id'] ?? '').toString().trim())
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    final usedLegacyUrls = _dryerMachinesList
+        .where((m) => (m['external_id'] ?? '').toString().trim().isEmpty)
+        .map((m) => (m['url'] ?? '').toString().replaceAll(' ', '_').toLowerCase())
+        .where((s) => s.isNotEmpty && s != '-')
+        .toSet();
+
+    final seenAddKeys = <String>{};
     final availablePlugs = _scannedPlugs.where((d) {
-      final String name = d['name'] ?? '';
-      final String rawUrl = name.replaceAll(' ', '_');
-      return !usedUrls.contains(rawUrl);
+      final id = _plugIdOf(d);
+      final rawUrlNorm = (d['name'] ?? '').toString().replaceAll(' ', '_').toLowerCase();
+      if (id.isNotEmpty && usedExtIds.contains(id)) return false;
+      if (id.isEmpty && usedLegacyUrls.contains(rawUrlNorm)) return false;
+      if (id.isNotEmpty &&
+          usedLegacyUrls.contains(rawUrlNorm) &&
+          !dupNames.contains((d['name'] ?? '').toString().trim().toLowerCase())) {
+        return false;
+      }
+      return seenAddKeys.add(_plugKeyForDropdown(d));
     }).toList();
 
+    String? autoFilledName;
+    bool submitting = false;
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -395,17 +571,17 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (source == 'manual') ...[
-                  TextField(
-                    controller: nameCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Nama Pengering (Kasir UI)',
-                      hintText: 'e.g. Pengering A',
-                      border: OutlineInputBorder(),
-                    ),
+                TextField(
+                  controller: nameCtrl,
+                  decoration: InputDecoration(
+                    labelText: 'Nama Pengering (Kasir UI)',
+                    hintText: source == 'manual'
+                        ? 'e.g. Pengering A'
+                        : 'Kosongkan untuk pakai nama stopkontak',
+                    border: const OutlineInputBorder(),
                   ),
-                  const SizedBox(height: 16),
-                ],
+                ),
+                const SizedBox(height: 16),
                 const Text('Sumber Integrasi:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF475569))),
                 const SizedBox(height: 8),
                 Row(
@@ -442,26 +618,47 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
                   const SizedBox(height: 12),
                   availablePlugs.isEmpty
                       ? const Text(
-                          'Semua stopkontak Bardi yang terdeteksi sudah dipetakan ke mesin lain.',
+                          'Belum ada stopkontak Bardi baru yang tersedia. Klik tombol Scan di atas jika belum sinkronisasi.',
                           style: TextStyle(fontSize: 11, color: Colors.orange, fontStyle: FontStyle.italic),
                         )
                       : DropdownButtonFormField<String>(
-                          value: selectedTuyaId,
+                          value: selectedPlugKey,
+                          isExpanded: true,
                           decoration: const InputDecoration(
                             labelText: 'Pilih Stopkontak Bardi',
                             border: OutlineInputBorder(),
                           ),
                           items: availablePlugs.map((d) {
-                            final String name = d['name'] ?? 'Bardi Smartplug';
-                            final String rawUrl = name.toString().replaceAll(' ', '_');
                             return DropdownMenuItem<String>(
-                              value: rawUrl,
-                              child: Text(name, style: const TextStyle(fontSize: 12)),
+                              value: _plugKeyForDropdown(d),
+                              child: Text(
+                                _plugDropdownLabel(d, dupNames),
+                                style: const TextStyle(fontSize: 12),
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             );
                           }).toList(),
                           onChanged: (val) {
                             if (val != null) {
-                              setModalState(() => selectedTuyaId = val);
+                              setModalState(() {
+                                selectedPlugKey = val;
+                                for (final d in availablePlugs) {
+                                  if (_plugKeyForDropdown(d) == val) {
+                                    final pName = (d['name'] ?? '').toString().trim();
+                                    final extId = _plugIdOf(d);
+                                    final isDup = dupNames.contains(pName.toLowerCase());
+                                    final suggested = (isDup && extId.isNotEmpty)
+                                        ? '$pName (${_plugTail4(extId)})'
+                                        : pName;
+                                    final curText = nameCtrl.text.trim();
+                                    if (curText.isEmpty || curText == autoFilledName) {
+                                      nameCtrl.text = suggested;
+                                      autoFilledName = suggested;
+                                    }
+                                    break;
+                                  }
+                                }
+                              });
                             }
                           },
                         ),
@@ -477,17 +674,31 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
             ElevatedButton(
               style: ElevatedButton.styleFrom(backgroundColor: primaryColor),
               onPressed: () {
-                String name = '';
+                if (submitting) return;
                 if (source == 'manual') {
-                  name = nameCtrl.text.trim();
+                  final name = nameCtrl.text.trim();
                   if (name.isEmpty) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(content: Text('Nama pengering wajib diisi')),
                     );
                     return;
                   }
+                  final duplicatePool = _allMachinesList.isNotEmpty ? _allMachinesList : _dryerMachinesList;
+                  final duplicate = duplicatePool.any(
+                    (m) =>
+                        MachineStatusService.canonicalKey((m['name'] ?? '').toString()) ==
+                        MachineStatusService.canonicalKey(name),
+                  );
+                  if (duplicate) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('Nama "$name" sudah digunakan oleh mesin lain')),
+                    );
+                    return;
+                  }
+                  submitting = true;
+                  _saveMachine(name, '-', 'pengering', provider: 'manual', externalId: '');
                 } else {
-                  if (selectedTuyaId == null) {
+                  if (selectedPlugKey == null) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(content: Text('Harap pilih stopkontak Bardi')),
                     );
@@ -495,15 +706,45 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
                   }
                   dynamic matchingPlug;
                   for (final d in availablePlugs) {
-                    if ((d['name'] ?? '').replaceAll(' ', '_') == selectedTuyaId) {
+                    if (_plugKeyForDropdown(d) == selectedPlugKey) {
                       matchingPlug = d;
                       break;
                     }
                   }
-                  name = matchingPlug != null ? matchingPlug['name'] : selectedTuyaId!.replaceAll('_', ' ');
+                  final plugName = (matchingPlug?['name'] ?? selectedPlugKey!).toString();
+                  final extId = _plugIdOf(matchingPlug);
+                  final isDup = dupNames.contains(plugName.trim().toLowerCase());
+                  final typedName = nameCtrl.text.trim();
+                  final finalName = typedName.isNotEmpty
+                      ? typedName
+                      : (isDup && extId.isNotEmpty
+                          ? '$plugName (${_plugTail4(extId)})'
+                          : plugName);
+                  final duplicatePool = _allMachinesList.isNotEmpty ? _allMachinesList : _dryerMachinesList;
+                  final duplicate = duplicatePool.any(
+                    (m) =>
+                        MachineStatusService.canonicalKey((m['name'] ?? '').toString()) ==
+                        MachineStatusService.canonicalKey(finalName),
+                  );
+                  if (duplicate) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('Nama "$finalName" sudah digunakan oleh mesin lain')),
+                    );
+                    return;
+                  }
+                  final baseUrl = plugName.replaceAll(' ', '_');
+                  final finalUrl = (isDup && extId.isNotEmpty)
+                      ? '${baseUrl}_${_plugTail4(extId)}'
+                      : baseUrl;
+                  submitting = true;
+                  _saveMachine(
+                    finalName,
+                    finalUrl,
+                    'pengering',
+                    provider: 'tuya',
+                    externalId: extId.isNotEmpty ? extId : null,
+                  );
                 }
-                final url = (source == 'tuya' && selectedTuyaId != null) ? selectedTuyaId! : '-';
-                _saveMachine(name, url, 'pengering');
                 Navigator.pop(ctx);
               },
               child: const Text('Simpan', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
@@ -515,22 +756,90 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
   }
 
   void _showEditMachineDialog(Map<String, dynamic> machine) {
-    final nameCtrl = TextEditingController(text: machine['name']);
+    final nameCtrl = TextEditingController(text: (machine['name'] ?? '').toString());
     final int id = machine['id'] as int;
-    final initialUrl = machine['url'].toString();
-    String source = initialUrl == '-' ? 'manual' : 'tuya';
-    String? selectedTuyaId = initialUrl == '-' ? null : initialUrl;
+    final initialUrl = (machine['url'] ?? '-').toString();
+    final initialExtId = (machine['external_id'] ?? '').toString().trim();
+    final bool initiallyTuya = !_isDryerManual(machine);
+    String source = initiallyTuya ? 'tuya' : 'manual';
+    final dupNames = _duplicatePlugNames();
 
-    final Set<String> usedUrls = _dryerMachinesList
+    final usedExtIds = _dryerMachinesList
         .where((m) => m['id'] != id)
-        .map((m) => m['url'].toString())
+        .map((m) => (m['external_id'] ?? '').toString().trim())
+        .where((s) => s.isNotEmpty)
         .toSet();
+    final usedLegacyUrls = _dryerMachinesList
+        .where((m) => m['id'] != id && (m['external_id'] ?? '').toString().trim().isEmpty)
+        .map((m) => (m['url'] ?? '').toString().replaceAll(' ', '_').toLowerCase())
+        .where((s) => s.isNotEmpty && s != '-')
+        .toSet();
+    final initialUrlNorm = initialUrl.replaceAll(' ', '_').toLowerCase();
+
+    final seenEditKeys = <String>{};
     final availablePlugs = _scannedPlugs.where((d) {
-      final String name = d['name'] ?? '';
-      final String rawUrl = name.replaceAll(' ', '_');
-      return !usedUrls.contains(rawUrl) || rawUrl == initialUrl;
+      final dId = _plugIdOf(d);
+      final rawUrlNorm = (d['name'] ?? '').toString().replaceAll(' ', '_').toLowerCase();
+      final isCurrentByExt = initialExtId.isNotEmpty && dId == initialExtId;
+      if (isCurrentByExt) return seenEditKeys.add(_plugKeyForDropdown(d));
+      // NEVER allow a legacy row to steal a device_id already owned by another dryer!
+      if (dId.isNotEmpty && usedExtIds.contains(dId)) return false;
+      final isCurrentLegacy = initialExtId.isEmpty && initialUrl != '-' && rawUrlNorm == initialUrlNorm;
+      if (isCurrentLegacy) return seenEditKeys.add(_plugKeyForDropdown(d));
+      if (dId.isEmpty && usedLegacyUrls.contains(rawUrlNorm)) return false;
+      if (dId.isNotEmpty &&
+          usedLegacyUrls.contains(rawUrlNorm) &&
+          !dupNames.contains((d['name'] ?? '').toString().trim().toLowerCase())) {
+        return false;
+      }
+      return seenEditKeys.add(_plugKeyForDropdown(d));
     }).toList();
 
+    final List<DropdownMenuItem<String>> dropdownItems = availablePlugs.map((d) {
+      return DropdownMenuItem<String>(
+        value: _plugKeyForDropdown(d),
+        child: Text(
+          _plugDropdownLabel(d, dupNames),
+          style: const TextStyle(fontSize: 12),
+          overflow: TextOverflow.ellipsis,
+        ),
+      );
+    }).toList();
+
+    // Always keep the machine's current Tuya mapping selectable even before scanning
+    // or when the device was renamed in Tuya Cloud.
+    String? initialSelectedKey;
+    if (initiallyTuya) {
+      for (final d in availablePlugs) {
+        final dId = _plugIdOf(d);
+        final rawUrlNorm = (d['name'] ?? '').toString().replaceAll(' ', '_').toLowerCase();
+        if ((initialExtId.isNotEmpty && dId == initialExtId) ||
+            (initialExtId.isEmpty && rawUrlNorm == initialUrlNorm)) {
+          initialSelectedKey = _plugKeyForDropdown(d);
+          break;
+        }
+      }
+      if (initialSelectedKey == null) {
+        initialSelectedKey = initialExtId.isNotEmpty ? initialExtId : initialUrl;
+        final currentLabel = initialExtId.isNotEmpty
+            ? '$initialUrl (ID: ...${_plugTail4(initialExtId)} • Aktif)'
+            : '$initialUrl (Pemetaan aktif saat ini)';
+        dropdownItems.insert(
+          0,
+          DropdownMenuItem<String>(
+            value: initialSelectedKey,
+            child: Text(
+              currentLabel,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        );
+      }
+    }
+    String? selectedPlugKey = initialSelectedKey;
+
+    bool submitting = false;
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -542,16 +851,15 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (source == 'manual') ...[
-                  TextField(
-                    controller: nameCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Nama Pengering (Kasir UI)',
-                      border: OutlineInputBorder(),
-                    ),
+                TextField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Nama Pengering (Kasir UI)',
+                    helperText: 'Mengubah nama tidak mengubah koneksi Bardi Tuya.',
+                    border: OutlineInputBorder(),
                   ),
-                  const SizedBox(height: 16),
-                ],
+                ),
+                const SizedBox(height: 16),
                 const Text('Sumber Integrasi:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF475569))),
                 const SizedBox(height: 8),
                 Row(
@@ -586,31 +894,34 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
                 ),
                 if (source == 'tuya') ...[
                   const SizedBox(height: 12),
-                  availablePlugs.isEmpty
+                  dropdownItems.isEmpty
                       ? const Text(
-                          'Semua stopkontak Bardi yang terdeteksi sudah dipetakan ke mesin lain.',
+                          'Belum ada stopkontak Bardi tersedia. Klik tombol Scan di atas untuk memilih perangkat.',
                           style: TextStyle(fontSize: 11, color: Colors.orange, fontStyle: FontStyle.italic),
                         )
                       : DropdownButtonFormField<String>(
-                          value: selectedTuyaId,
+                          value: dropdownItems.any((it) => it.value == selectedPlugKey)
+                              ? selectedPlugKey
+                              : null,
+                          isExpanded: true,
                           decoration: const InputDecoration(
-                            labelText: 'Pilih Stopkontak Bardi',
+                            labelText: 'Stopkontak Bardi Terhubung',
                             border: OutlineInputBorder(),
                           ),
-                          items: availablePlugs.map((d) {
-                            final String name = d['name'] ?? 'Bardi Smartplug';
-                            final String rawUrl = name.toString().replaceAll(' ', '_');
-                            return DropdownMenuItem<String>(
-                              value: rawUrl,
-                              child: Text(name, style: const TextStyle(fontSize: 12)),
-                            );
-                          }).toList(),
+                          items: dropdownItems,
                           onChanged: (val) {
                             if (val != null) {
-                              setModalState(() => selectedTuyaId = val);
+                              setModalState(() => selectedPlugKey = val);
                             }
                           },
                         ),
+                  if (initiallyTuya && _scannedPlugs.isEmpty) ...[
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Pemetaan saat ini dipertahankan. Anda bisa langsung mengubah nama pengering, atau klik Scan di atas jika ingin mengganti stopkontak.',
+                      style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                    ),
+                  ],
                 ],
               ],
             ),
@@ -623,33 +934,85 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
             ElevatedButton(
               style: ElevatedButton.styleFrom(backgroundColor: primaryColor),
               onPressed: () {
-                String name = '';
+                if (submitting) return;
+                final name = nameCtrl.text.trim();
+                if (name.isEmpty) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Nama pengering wajib diisi')),
+                  );
+                  return;
+                }
+                final duplicatePool = _allMachinesList.isNotEmpty ? _allMachinesList : _dryerMachinesList;
+                final duplicate = duplicatePool.any(
+                  (m) =>
+                      m['id'] != id &&
+                      MachineStatusService.canonicalKey((m['name'] ?? '').toString()) ==
+                          MachineStatusService.canonicalKey(name),
+                );
+                if (duplicate) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('Nama "$name" sudah digunakan oleh mesin lain')),
+                  );
+                  return;
+                }
                 if (source == 'manual') {
-                  name = nameCtrl.text.trim();
-                  if (name.isEmpty) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Nama pengering wajib diisi')),
-                    );
-                    return;
-                  }
+                  submitting = true;
+                  _saveMachine(
+                    name,
+                    '-',
+                    'pengering',
+                    id: id,
+                    provider: 'manual',
+                    externalId: '',
+                  );
                 } else {
-                  if (selectedTuyaId == null) {
+                  if (selectedPlugKey == null || selectedPlugKey!.isEmpty) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(content: Text('Harap pilih stopkontak Bardi')),
                     );
                     return;
                   }
+                  submitting = true;
                   dynamic matchingPlug;
                   for (final d in availablePlugs) {
-                    if ((d['name'] ?? '').replaceAll(' ', '_') == selectedTuyaId) {
+                    if (_plugKeyForDropdown(d) == selectedPlugKey) {
                       matchingPlug = d;
                       break;
                     }
                   }
-                  name = matchingPlug != null ? matchingPlug['name'] : selectedTuyaId!.replaceAll('_', ' ');
+                  if (matchingPlug != null) {
+                    final plugName = (matchingPlug['name'] ?? '').toString();
+                    final extId = _plugIdOf(matchingPlug);
+                    final keepingSamePlug =
+                        (initialExtId.isNotEmpty && extId == initialExtId) ||
+                            (initialExtId.isEmpty && selectedPlugKey == initialUrl);
+                    final finalUrl = keepingSamePlug
+                        ? initialUrl
+                        : ((dupNames.contains(plugName.trim().toLowerCase()) && extId.isNotEmpty)
+                            ? '${plugName.replaceAll(' ', '_')}_${_plugTail4(extId)}'
+                            : plugName.replaceAll(' ', '_'));
+                    _saveMachine(
+                      name,
+                      finalUrl,
+                      'pengering',
+                      id: id,
+                      provider: 'tuya',
+                      externalId: extId.isNotEmpty
+                          ? extId
+                          : (initialExtId.isNotEmpty ? initialExtId : null),
+                    );
+                  } else {
+                    // Rename-only edit keeping existing active Tuya mapping verbatim.
+                    _saveMachine(
+                      name,
+                      initialUrl,
+                      'pengering',
+                      id: id,
+                      provider: 'tuya',
+                      externalId: initialExtId.isNotEmpty ? initialExtId : null,
+                    );
+                  }
                 }
-                final url = (source == 'tuya' && selectedTuyaId != null) ? selectedTuyaId! : '-';
-                _saveMachine(name, url, 'pengering', id: id);
                 Navigator.pop(ctx);
               },
               child: const Text('Simpan', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
@@ -891,6 +1254,19 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
   }
 
   Widget _buildStatusCard() {
+    final bool hasSavedOrLivePlugs =
+        _scannedPlugs.isNotEmpty || MachineStatusService.instance.bardiOk;
+    final Color statusColor = _isConnected
+        ? Colors.green
+        : (hasSavedOrLivePlugs ? Colors.orange : Colors.redAccent);
+    final IconData statusIcon = _isConnected
+        ? Icons.check_circle_rounded
+        : (hasSavedOrLivePlugs ? Icons.lan_rounded : Icons.cancel_rounded);
+    final String statusTitle = _isConnected
+        ? 'Terhubung (Kredensial Aktif)'
+        : (hasSavedOrLivePlugs
+            ? 'Aktif via LAN Lokal (Kredensial Cloud Belum Lengkap)'
+            : 'Kredensial Belum Terisi Lengkap');
     return Container(
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
@@ -903,12 +1279,12 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
           Container(
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: _isConnected ? Colors.green.withOpacity(0.08) : Colors.redAccent.withOpacity(0.08),
+              color: statusColor.withOpacity(0.08),
               borderRadius: BorderRadius.circular(12),
             ),
             child: Icon(
-              _isConnected ? Icons.check_circle_rounded : Icons.cancel_rounded,
-              color: _isConnected ? Colors.green : Colors.redAccent,
+              statusIcon,
+              color: statusColor,
               size: 28,
             ),
           ),
@@ -923,7 +1299,7 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  _isConnected ? 'Terhubung (Kredensial Aktif)' : 'Kredensial Belum Terisi Lengkap',
+                  statusTitle,
                   style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
                 ),
               ],
@@ -962,7 +1338,12 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
           const SizedBox(height: 14),
           _buildTextField('App Account UID', _appUidCtrl, 'Masukkan UID Akun Smart Life/Bardi Anda'),
           const SizedBox(height: 14),
-          _buildTextField('Endpoint Region URL', _endpointCtrl, 'https://openapi.tuyaus.com'),
+          _buildTextField('Endpoint Region URL', _endpointCtrl, 'https://openapi-sg.iotbing.com'),
+          const SizedBox(height: 6),
+          const Text(
+            'Singapore (Indonesia / Smart Life): https://openapi-sg.iotbing.com  •  Western America: https://openapi.tuyaus.com',
+            style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+          ),
           const SizedBox(height: 24),
           Row(
             mainAxisAlignment: MainAxisAlignment.end,
@@ -1080,7 +1461,8 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
                   itemBuilder: (context, index) {
                     final dev = _scannedPlugs[index];
                     final String name = dev['name'] ?? 'Bardi Smartplug';
-                    final String devId = dev['id'] ?? dev['device_id'] ?? '-';
+                    final String devId = _plugIdOf(dev).isNotEmpty ? _plugIdOf(dev) : '-';
+                    final bool isDupName = _duplicatePlugNames().contains(name.trim().toLowerCase());
                     final bool isOnline = dev['online'] == true;
                     
                     return Padding(
@@ -1093,13 +1475,34 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text(
-                                  name,
-                                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: Color(0xFF0F172A)),
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        name,
+                                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: Color(0xFF0F172A)),
+                                      ),
+                                    ),
+                                    if (isDupName) ...[
+                                      const SizedBox(width: 8),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                        decoration: BoxDecoration(
+                                          color: Colors.orange.withOpacity(0.12),
+                                          borderRadius: BorderRadius.circular(6),
+                                          border: Border.all(color: Colors.orange.withOpacity(0.4)),
+                                        ),
+                                        child: const Text(
+                                          'DUPLIKAT NAMA',
+                                          style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold, color: Colors.deepOrange),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  'ID: ${devId.substring(0, devId.length > 8 ? 8 : devId.length)}... | Kategori: cz',
+                                  'ID: ${_shortPlugId(devId)} | Kategori: cz',
                                   style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
                                 ),
                               ],
@@ -1238,7 +1641,8 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
                         final id = m['id'] as int;
                         final name = m['name'].toString();
                         final url = m['url'].toString();
-                        final isManual = url == '-';
+                        final extId = (m['external_id'] ?? '').toString().trim();
+                        final isManual = _isDryerManual(m);
 
                         return Container(
                           padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 16),
@@ -1300,8 +1704,13 @@ class _BardiTuyaSettingsScreenState extends State<BardiTuyaSettingsScreen> {
                               Expanded(
                                 flex: 6,
                                 child: Text(
-                                  isManual ? '-' : url,
+                                  isManual
+                                      ? '-'
+                                      : (extId.isNotEmpty
+                                          ? '$url  •  ID: ...${_plugTail4(extId)}'
+                                          : url),
                                   style: const TextStyle(fontSize: 12, color: Color(0xFF475569), fontStyle: FontStyle.italic),
+                                  overflow: TextOverflow.ellipsis,
                                 ),
                               ),
 

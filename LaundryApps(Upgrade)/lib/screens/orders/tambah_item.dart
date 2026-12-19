@@ -81,7 +81,10 @@ class _TambahItemScreenState extends State<TambahItemScreen> {
     });
   }
 
+  bool _isSavingItem = false;
+
   Future<void> _tambahItem() async {
+    if (_isSavingItem) return;
     final String nama = _namaController.text.trim();
     final String hargaText = _hargaController.text.trim();
     final String stockText = _stockController.text.trim();
@@ -112,39 +115,46 @@ class _TambahItemScreenState extends State<TambahItemScreen> {
       }
     }
 
-    final item = TransactionModel(
-      nama: nama,
-      harga: harga,
-      stock: stock,
-      isUnlimitedStock: _isUnlimitedStock,
-      isStaffRestockable: _isStaffRestockable,
-      machineType: _machineType,
-      machineId: _machineId,
-      earnLoyalty: _earnLoyalty,
-      type: TransactionType.item,
-      createdAt: DateTime.now(),
-    );
+    _isSavingItem = true;
+    try {
+      final item = TransactionModel(
+        nama: nama,
+        harga: harga,
+        stock: stock,
+        isUnlimitedStock: _isUnlimitedStock,
+        isStaffRestockable: _isStaffRestockable,
+        machineType: _machineType,
+        machineId: _machineId,
+        earnLoyalty: _earnLoyalty,
+        type: TransactionType.item,
+        createdAt: DateTime.now(),
+      );
 
-    final success = await _repository.insertTransaction(item) > 0;
-    if (success) {
-      _namaController.clear();
-      _hargaController.clear();
-      _stockController.clear();
-      setState(() {
-        _isUnlimitedStock = false;
-        _isStaffRestockable = false;
-        _earnLoyalty = true;
-        _machineType = null;
-        _machineId = null;
-      });
-      _loadItems();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Item berhasil ditambahkan.'), backgroundColor: Colors.green),
-      );
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Gagal menambahkan item.')),
-      );
+      final success = await _repository.insertTransaction(item) > 0;
+      if (success) {
+        _namaController.clear();
+        _hargaController.clear();
+        _stockController.clear();
+        if (mounted) {
+          setState(() {
+            _isUnlimitedStock = false;
+            _isStaffRestockable = false;
+            _earnLoyalty = true;
+            _machineType = null;
+            _machineId = null;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Item berhasil ditambahkan.'), backgroundColor: Colors.green),
+          );
+        }
+        await _loadItems();
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Gagal menambahkan item.')),
+        );
+      }
+    } finally {
+      _isSavingItem = false;
     }
   }
 

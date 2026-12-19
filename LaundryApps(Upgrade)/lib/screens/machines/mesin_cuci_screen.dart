@@ -80,6 +80,7 @@ class _MesinCuciScreenState extends State<MesinCuciScreen> {
   Future<void> _saveCustomOrder() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList('machines_order_cuci', _customOrder);
+    await _db.reorderMachinesByNames('cuci', _customOrder);
   }
 
   Future<void> _loadSavedMachines() async {

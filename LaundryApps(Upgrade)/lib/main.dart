@@ -26,7 +26,6 @@ import 'screens/admin/pengeluaran_screen.dart';
 import 'screens/admin/debug_console_screen.dart';
 import 'screens/history/global_history_screen.dart';
 import 'screens/auth/check_role.dart';
-import 'screens/machines/mesin_cuci_screen.dart';
 import 'services/machine_status_service.dart';
 import 'services/notification_service.dart';
 import 'services/backend_services_manager.dart';
@@ -36,6 +35,7 @@ import 'database/models/database_helper.dart';
 import 'database/models/user_model.dart';
 import 'transactions/user_repository.dart';
 import 'utils/globals.dart';
+import 'utils/revenue_lock_manager.dart';
 import 'package:flutter_native_splash/flutter_native_splash.dart';
 import 'package:flutter/foundation.dart';
 import 'utils/error_boundary.dart';
@@ -85,6 +85,7 @@ void main() async {
   ]);
 
   final prefs = initResults[1] as SharedPreferences;
+  RevenueLockManager.instance.initFromPrefs(prefs);
   final userId = prefs.getInt('user_id');
   final isSetupDone = prefs.getBool('is_setup_done') ?? false;
 
@@ -208,7 +209,7 @@ class MyApp extends StatelessWidget {
               return Scaffold(body: Center(child: CircularProgressIndicator()));
             }
             if (snapshot.data == true) {
-              return const MesinCuciScreen();
+              return const LgThinqSettingsScreen();
             }
             // Redirect to dashboard if not admin
             WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -227,7 +228,7 @@ class MyApp extends StatelessWidget {
               return Scaffold(body: Center(child: CircularProgressIndicator()));
             }
             if (snapshot.data == true) {
-              return const MesinPengeringScreen();
+              return const BardiTuyaSettingsScreen();
             }
             // Redirect to dashboard if not admin
             WidgetsBinding.instance.addPostFrameCallback((_) {

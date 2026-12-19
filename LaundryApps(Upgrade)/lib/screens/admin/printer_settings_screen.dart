@@ -7,6 +7,7 @@ import 'package:print_bluetooth_thermal/print_bluetooth_thermal.dart';
 import 'package:printing/printing.dart';
 import '../../services/printer_service.dart';
 import '../../services/machine_status_service.dart';
+import '../../utils/escpos_receipt_builder.dart';
 import '../../utils/style_constants.dart';
 import '../machines/machine_label_dialog.dart';
 
@@ -25,6 +26,9 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
 
   String _connectionType = 'usb'; // 'usb' or 'bluetooth'
   int _receiptWidth = 58; // 58, 76 (Epson TM-U220D), 80
+  String _usbPrintMode = EscPosReceiptBuilder.modeRawEscPos;
+  String _speedPreset = EscPosReceiptBuilder.speedFast;
+  bool _autoCut = true;
 
   // USB Printers State
   List<Printer> _usbPrinters = [];
@@ -70,6 +74,13 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
       _footerNoteController.text = prefs.getString('biz_footer') ?? 'Terima kasih telah mencuci di Azima Laundry!';
       _connectionType = prefs.getString('printer_connection_type') ?? 'usb';
       _receiptWidth = prefs.getInt('receipt_width') ?? 58;
+      _usbPrintMode = EscPosReceiptBuilder.normalizePrintMode(
+        prefs.getString('printer_usb_mode'),
+      );
+      _speedPreset = EscPosReceiptBuilder.normalizeSpeedPreset(
+        prefs.getString('printer_speed_preset'),
+      );
+      _autoCut = prefs.getBool('printer_auto_cut') ?? true;
       _selectedUsbPrinter = prefs.getString('printer_usb_name') ?? '';
       _selectedBtAddress = prefs.getString('printer_mac') ?? '';
     });
@@ -121,15 +132,33 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
   }
 
   Future<void> _selectUsbPrinter(Printer printer) async {
-    setState(() => _selectedUsbPrinter = printer.name);
+    final isDotMatrix = EscPosReceiptBuilder.isDotMatrixPrinter(printer.name, 0);
+    final isVirtual = EscPosReceiptBuilder.isVirtualNonEscPosPrinter(printer.name);
+    final bool autoSwitched76 = isDotMatrix && _receiptWidth != 76;
+    setState(() {
+      _selectedUsbPrinter = printer.name;
+      if (autoSwitched76) {
+        _receiptWidth = 76;
+      }
+      if (!isVirtual && _usbPrintMode == EscPosReceiptBuilder.modePdfGraphic && isDotMatrix) {
+        _usbPrintMode = EscPosReceiptBuilder.modeRawEscPos;
+      }
+    });
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('printer_usb_name', printer.name);
     await prefs.setString('printer_connection_type', 'usb');
+    if (autoSwitched76) {
+      await prefs.setInt('receipt_width', 76);
+    }
+    await prefs.setString('printer_usb_mode', _usbPrintMode);
 
     if (mounted) {
+      final msg = autoSwitched76
+          ? 'Printer ${printer.name} aktif (otomatis diset ke 76 mm + RAW ESC/POS Cepat)'
+          : 'Printer kabel aktif diset ke: ${printer.name}';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Printer kabel aktif diset ke: ${printer.name}'),
+          content: Text(msg),
           backgroundColor: const Color(0xFF10B981),
           behavior: SnackBarBehavior.floating,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
@@ -189,15 +218,22 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
     }
   }
 
-  Future<void> _saveAllSettings() async {
+  Future<void> _persistPrintPrefsLocally() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('printer_connection_type', _connectionType);
     await prefs.setString('printer_usb_name', _selectedUsbPrinter);
     await prefs.setInt('receipt_width', _receiptWidth);
+    await prefs.setString('printer_usb_mode', _usbPrintMode);
+    await prefs.setString('printer_speed_preset', _speedPreset);
+    await prefs.setBool('printer_auto_cut', _autoCut);
     await prefs.setString('biz_name', _businessNameController.text.trim());
     await prefs.setString('biz_address', _businessAddressController.text.trim());
     await prefs.setString('biz_phone', _businessPhoneController.text.trim());
     await prefs.setString('biz_footer', _footerNoteController.text.trim());
+  }
+
+  Future<void> _saveAllSettings() async {
+    await _persistPrintPrefsLocally();
 
     // Sync Biz Profile to Backend API config.json
     try {
@@ -249,6 +285,7 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
     );
 
     try {
+      await _persistPrintPrefsLocally();
       final result = await PrinterService.printTestPage();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -364,9 +401,12 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
                       children: [
                         Icon(Icons.print_rounded, size: 22, color: Color(0xFF0F172A)),
                         SizedBox(width: 10),
-                        Text(
-                          'Pilih Tipe Koneksi Printer',
-                          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                        Expanded(
+                          child: Text(
+                            'Pilih Tipe Koneksi Printer',
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                          ),
                         ),
                       ],
                     ),
@@ -461,6 +501,13 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
                           ],
                         ),
                       ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    children: [
                       OutlinedButton.icon(
                         onPressed: _isClearingSpooler ? null : _clearSpooler,
                         icon: _isClearingSpooler
@@ -477,7 +524,6 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                         ),
                       ),
-                      const SizedBox(width: 12),
                       ElevatedButton.icon(
                         onPressed: () => MachineLabelDialog.show(context),
                         icon: const Icon(Icons.label_important_rounded, size: 18, color: Colors.white),
@@ -489,7 +535,6 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
                           elevation: 0,
                         ),
                       ),
-                      const SizedBox(width: 12),
                       ElevatedButton.icon(
                         onPressed: _isTestingPrint ? null : _testPrint,
                         icon: const Icon(Icons.print_rounded, size: 18, color: Colors.white),
@@ -501,7 +546,6 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
                           elevation: 0,
                         ),
                       ),
-                      const SizedBox(width: 12),
                       ElevatedButton.icon(
                         onPressed: _saveAllSettings,
                         icon: const Icon(Icons.save_rounded, size: 18, color: Colors.white),
@@ -542,6 +586,7 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
                   // Receipt Paper Width Selector (with Epson TM-U220D 76mm Support!)
                   DropdownButtonFormField<int>(
                     value: _receiptWidth,
+                    isExpanded: true,
                     decoration: _inputDecoration('Lebar Kertas Cetak (Printer POS)', 'Pilih ukuran kertas', Icons.straighten_rounded),
                     items: const [
                       DropdownMenuItem(
@@ -550,7 +595,7 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
                           children: [
                             Icon(Icons.receipt_rounded, size: 18, color: Color(0xFF64748B)),
                             SizedBox(width: 10),
-                            Text('58 mm (Printer Thermal Standar Kasir)', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5)),
+                            Expanded(child: Text('58 mm (Printer Thermal Standar Kasir)', overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5))),
                           ],
                         ),
                       ),
@@ -560,7 +605,7 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
                           children: [
                             Icon(Icons.precision_manufacturing_rounded, size: 18, color: Color(0xFF6366F1)),
                             SizedBox(width: 10),
-                            Text('76 mm (Dot Matrix Epson TM-U220D / Star SP700)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: Color(0xFF4338CA))),
+                            Expanded(child: Text('76 mm (Dot Matrix Epson TM-U220D / Star SP700)', overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: Color(0xFF4338CA)))),
                           ],
                         ),
                       ),
@@ -570,7 +615,7 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
                           children: [
                             Icon(Icons.receipt_long_rounded, size: 18, color: Color(0xFF64748B)),
                             SizedBox(width: 10),
-                            Text('80 mm (Printer Thermal Lebar / POS-80)', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5)),
+                            Expanded(child: Text('80 mm (Printer Thermal Lebar / POS-80)', overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5))),
                           ],
                         ),
                       ),
@@ -605,7 +650,7 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
                                 ),
                                 SizedBox(height: 4),
                                 Text(
-                                  '• Ukuran font otomatis diperbesar (13.5pt Header / 10pt Item) dengan ketebalan ekstra tebal agar teks terbaca tajam dan rapat di pita ribbon/NCR 2-ply 9-pin.\n• Margin telah disesuaikan dengan batas area cetak 63.5 mm (40 kolom) agar tidak terpotong di tepi kertas.',
+                                  '• Mode RAW ESC/POS mengirim teks langsung ke font bawaan 9-pin + Bidirectional (kiri-kanan), 5x-10x lebih cepat dibanding mode PDF Grafis.\n• Area cetak 40 kolom (Font B: Cepat/Turbo) atau 33 kolom (Font A: Tebal 2-Ply) pas di pita ribbon/NCR tanpa terpotong.',
                                   style: TextStyle(fontSize: 11.5, color: Color(0xFF4338CA), height: 1.4),
                                 ),
                               ],
@@ -617,10 +662,260 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
                   ],
                   const SizedBox(height: 18),
 
+                  // Speed & Print Mode Configuration Card
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF8FAFC),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(7),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF10B981).withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(9),
+                              ),
+                              child: const Icon(Icons.speed_rounded, size: 18, color: Color(0xFF059669)),
+                            ),
+                            const SizedBox(width: 10),
+                            const Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Kecepatan & Mode Cetak Printer',
+                                    style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                                  ),
+                                  Text(
+                                    'Gunakan RAW ESC/POS agar printer menulis 5x-10x lebih cepat tanpa render grafis',
+                                    style: TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 14),
+                        if (_connectionType == 'usb') ...[
+                          DropdownButtonFormField<String>(
+                            value: _usbPrintMode,
+                            isExpanded: true,
+                            decoration: _inputDecoration(
+                              'Mode Cetak USB',
+                              'Pilih mode kirim ke printer USB',
+                              Icons.bolt_rounded,
+                            ),
+                            items: const [
+                              DropdownMenuItem(
+                                value: EscPosReceiptBuilder.modeRawEscPos,
+                                child: Text(
+                                  'RAW ESC/POS — Super Cepat 5x-10x (Font Hardware, Rekomendasi)',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13, color: Color(0xFF047857)),
+                                ),
+                              ),
+                              DropdownMenuItem(
+                                value: EscPosReceiptBuilder.modePdfGraphic,
+                                child: Text(
+                                  'PDF Grafis — Driver Windows (Lebih lambat, untuk printer non-POS/PDF)',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: Color(0xFF475569)),
+                                ),
+                              ),
+                            ],
+                            onChanged: (val) {
+                              if (val != null) {
+                                setState(() => _usbPrintMode = val);
+                              }
+                            },
+                          ),
+                          const SizedBox(height: 12),
+                        ],
+                        if (_connectionType == 'bluetooth' ||
+                            _usbPrintMode == EscPosReceiptBuilder.modeRawEscPos) ...[
+                          DropdownButtonFormField<String>(
+                            value: _speedPreset,
+                            isExpanded: true,
+                            decoration: _inputDecoration(
+                              'Kecepatan Tulis Head Printer',
+                              'Pilih kecepatan cetak hardware',
+                              Icons.flash_on_rounded,
+                            ),
+                            items: const [
+                              DropdownMenuItem(
+                                value: EscPosReceiptBuilder.speedTurbo,
+                                child: Text(
+                                  'Super Cepat (Turbo) — Bidirectional + Font Ringkas + Single-Pass (Maks 6,0 baris/dtk)',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13, color: Color(0xFFD97706)),
+                                ),
+                              ),
+                              DropdownMenuItem(
+                                value: EscPosReceiptBuilder.speedFast,
+                                child: Text(
+                                  'Cepat (Rekomendasi) — Bidirectional + 40 Kolom + Tebal di Header & Total',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13, color: Color(0xFF047857)),
+                                ),
+                              ),
+                              DropdownMenuItem(
+                                value: EscPosReceiptBuilder.speedNormal,
+                                child: Text(
+                                  'Tebal & Jelas (2-Ply / Karbon) — Bidirectional + Font A Besar & Tebal',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: Color(0xFF334155)),
+                                ),
+                              ),
+                            ],
+                            onChanged: (val) {
+                              if (val != null) {
+                                setState(() => _speedPreset = val);
+                              }
+                            },
+                          ),
+                          const SizedBox(height: 6),
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                            activeThumbColor: primaryColor,
+                            title: const Text(
+                              'Auto-Cut Kertas Setelah Cetak',
+                              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Color(0xFF1E293B)),
+                            ),
+                            subtitle: const Text(
+                              'Aktifkan potong otomatis (aman tetap nyala pada TM-U220D sobek manual)',
+                              style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                            ),
+                            value: _autoCut,
+                            onChanged: (v) => setState(() => _autoCut = v),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+
                   TextField(
                     controller: _footerNoteController,
                     maxLines: 2,
                     decoration: _inputDecoration('Catatan Kaki Struk (Footer Message)', 'Misal: Terima kasih telah mencuci di tempat kami!', Icons.notes_rounded),
+                  ),
+                  const SizedBox(height: 24),
+                  const Divider(height: 1, color: Color(0xFFE2E8F0)),
+                  const SizedBox(height: 20),
+                  AnimatedBuilder(
+                    animation: Listenable.merge([
+                      _businessNameController,
+                      _businessAddressController,
+                      _businessPhoneController,
+                      _footerNoteController,
+                    ]),
+                    builder: (context, _) {
+                      final name = _businessNameController.text.trim().isEmpty
+                          ? 'SMART LAUNDRY'
+                          : _businessNameController.text.trim().toUpperCase();
+                      final addr = _businessAddressController.text.trim();
+                      final phone = _businessPhoneController.text.trim();
+                      final footer = _footerNoteController.text.trim().isEmpty
+                          ? 'Terima kasih telah mencuci di tempat kami!'
+                          : _footerNoteController.text.trim();
+                      return Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(18),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF8FAFC),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: const Color(0xFFCBD5E1)),
+                        ),
+                        child: Column(
+                          children: [
+                            Wrap(
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(Icons.visibility_rounded, size: 17, color: Color(0xFF475569)),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      'Preview Hasil Nota Kasir ($_receiptWidth mm)',
+                                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                                    ),
+                                  ],
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: _usbPrintMode == EscPosReceiptBuilder.modeRawEscPos
+                                        ? const Color(0xFFDCFCE7)
+                                        : const Color(0xFFE2E8F0),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Text(
+                                    _usbPrintMode == EscPosReceiptBuilder.modeRawEscPos
+                                        ? 'RAW • ${EscPosReceiptBuilder.speedLabel(_speedPreset)}'
+                                        : 'PDF Grafis',
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: _usbPrintMode == EscPosReceiptBuilder.modeRawEscPos
+                                          ? const Color(0xFF065F46)
+                                          : const Color(0xFF334155),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 14),
+                            Container(
+                              constraints: const BoxConstraints(maxWidth: 380),
+                              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: const Color(0xFFE2E8F0)),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Text(name, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 13.5)),
+                                  if (addr.isNotEmpty)
+                                    Text(addr, textAlign: TextAlign.center, style: const TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+                                  if (phone.isNotEmpty)
+                                    Text('Tel: $phone', textAlign: TextAlign.center, style: const TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+                                  const Divider(height: 16),
+                                  _buildPreviewRow('No. Nota: #1042', 'Budi Santoso', isBold: true, fontSize: 11),
+                                  const Divider(height: 14),
+                                  _buildPreviewRow('4x Cuci Kiloan Reguler', 'Rp 28.000', valueBold: true),
+                                  const SizedBox(height: 2),
+                                  _buildPreviewRow('1x Pengering Ekstra', 'Rp 10.000', valueBold: true),
+                                  const Divider(height: 14),
+                                  _buildPreviewRow('TOTAL TAGIHAN:', 'Rp 38.000', isBold: true, valueBold: true, fontSize: 12),
+                                  const SizedBox(height: 3),
+                                  _buildPreviewRow('Metode Bayar:', 'TUNAI', valueBold: true, fontSize: 11, color: const Color(0xFF475569)),
+                                  const SizedBox(height: 2),
+                                  _buildPreviewRow('Uang Bayar:', 'Rp 50.000', isBold: true, valueBold: true, color: const Color(0xFF047857)),
+                                  const SizedBox(height: 2),
+                                  _buildPreviewRow('Uang Kembalian:', 'Rp 12.000', isBold: true, valueBold: true, color: const Color(0xFFD97706)),
+                                  const SizedBox(height: 3),
+                                  _buildPreviewRow('Status:', 'LUNAS', valueBold: true, fontSize: 11, color: const Color(0xFF475569), valueColor: const Color(0xFF047857)),
+                                  const Divider(height: 14),
+                                  Text(footer, textAlign: TextAlign.center, style: const TextStyle(fontSize: 11, color: Color(0xFF475569))),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
                   ),
                 ],
               ),
@@ -682,12 +977,15 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
           children: [
             Icon(icon, size: 16, color: isSelected ? primaryColor : const Color(0xFF64748B)),
             const SizedBox(width: 6),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: isSelected ? FontWeight.w800 : FontWeight.w600,
-                color: isSelected ? primaryColor : const Color(0xFF64748B),
+            Flexible(
+              child: Text(
+                label,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: isSelected ? FontWeight.w800 : FontWeight.w600,
+                  color: isSelected ? primaryColor : const Color(0xFF64748B),
+                ),
               ),
             ),
           ],
@@ -703,11 +1001,14 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
           child: Row(
             children: [
-              const Text(
-                'Printer Kabel Terdeteksi (Windows)',
-                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: Color(0xFF475569)),
+              const Expanded(
+                child: Text(
+                  'Printer Kabel Terdeteksi (Windows)',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: Color(0xFF475569)),
+                ),
               ),
-              const Spacer(),
+              const SizedBox(width: 8),
               IconButton(
                 icon: const Icon(Icons.refresh_rounded, size: 18),
                 onPressed: _loadUsbPrinters,
@@ -913,6 +1214,44 @@ class _PrinterSettingsScreenState extends State<PrinterSettingsScreen> {
                         );
                       },
                     ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPreviewRow(
+    String label,
+    String value, {
+    bool isBold = false,
+    bool valueBold = false,
+    double fontSize = 11.5,
+    Color? color,
+    Color? valueColor,
+  }) {
+    final labelClr = color ?? const Color(0xFF0F172A);
+    final valClr = valueColor ?? color ?? const Color(0xFF0F172A);
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Expanded(
+          child: Text(
+            label,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: fontSize,
+              fontWeight: isBold ? FontWeight.w700 : FontWeight.normal,
+              color: labelClr,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          value,
+          style: TextStyle(
+            fontSize: fontSize,
+            fontWeight: valueBold ? FontWeight.w800 : FontWeight.w600,
+            color: valClr,
+          ),
         ),
       ],
     );

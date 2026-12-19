@@ -27,7 +27,15 @@ class OrderRepository {
     int? paidAmount,
     bool? isPaid,
     int? assignedMachineId,
+    int? cashReceived,
+    int? changeAmount,
+    int? customerId,
+    String? clientOrderId,
   }) async {
+    final effectiveClientOrderId = (clientOrderId != null && clientOrderId.trim().isNotEmpty)
+        ? clientOrderId.trim()
+        : 'ord-${DateTime.now().microsecondsSinceEpoch}-${userId}-${totalAmount}';
+
     // 1. Try Backend Atomic Creation & Price Verification
     try {
       final itemsPayload = items.map((it) => {
@@ -37,6 +45,7 @@ class OrderRepository {
       }).toList();
 
       final res = await _statusService.createOrderBackend(
+        customerId: customerId,
         customerName: customerName,
         customerPhone: customerPhone,
         items: itemsPayload,
@@ -45,6 +54,9 @@ class OrderRepository {
         paidAmount: paidAmount,
         isPaid: isPaid,
         assignedMachineId: assignedMachineId,
+        cashReceived: cashReceived,
+        changeAmount: changeAmount,
+        clientOrderId: effectiveClientOrderId,
       );
 
       if (res['success'] == true && res['order'] != null) {
@@ -58,9 +70,10 @@ class OrderRepository {
       print('[OrderRepository] Backend createOrder fallback: $e');
     }
 
-    // 2. Local SQLite Fallback
+    // 2. Local SQLite Fallback (deduplicated via identical clientOrderId!)
     try {
       final order = Order(
+        customerId: customerId,
         customerName: customerName,
         customerPhone: customerPhone,
         orderDate: DateTime.now(),
@@ -72,9 +85,12 @@ class OrderRepository {
         paidAmount: paidAmount ?? (paymentMethod == 'Tunai / Cash' ? totalAmount : 0),
         paymentMethod: paymentMethod,
         assignedMachineId: assignedMachineId,
+        cashReceived: cashReceived ?? 0,
+        changeAmount: changeAmount ?? 0,
+        clientOrderId: effectiveClientOrderId,
       );
 
-      final id = await _databaseHelper.insertOrder(order);
+      final id = await _databaseHelper.insertOrder(order, deductStock: true);
       return id > 0 ? id : null;
     } catch (e) {
       print('Error creating order: $e');

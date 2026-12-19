@@ -84,7 +84,14 @@ class _CustomerScreenState extends State<CustomerScreen> {
     if (mounted) {
       setState(() {
         _customers = data.map((e) => Customer.fromMap(e)).toList();
-        _filteredCustomers = _customers;
+        final activeQuery = _searchController.text.trim().toLowerCase();
+        if (activeQuery.isEmpty) {
+          _filteredCustomers = _customers;
+        } else {
+          _filteredCustomers = _customers.where((c) {
+            return c.name.toLowerCase().contains(activeQuery) || c.phone.contains(activeQuery);
+          }).toList();
+        }
         _duplicateCustomerNames = dupes;
         _isLoading = false;
 
@@ -104,10 +111,18 @@ class _CustomerScreenState extends State<CustomerScreen> {
   Future<void> _loadCustomerOrders(Customer customer) async {
     try {
       final allOrders = await _db.getAllOrders();
-      final filtered = allOrders.where((o) =>
-        o.customerName.trim().toLowerCase() == customer.name.trim().toLowerCase() ||
-        (customer.phone.isNotEmpty && o.customerPhone == customer.phone)
-      ).toList();
+      final filtered = allOrders.where((o) {
+        if (o.customerId == -1) return false;
+        if (o.customerId != null) {
+          return customer.id != null && o.customerId == customer.id;
+        }
+        return DatabaseHelper.doesLegacyOrderMatchCustomer(
+          orderName: o.customerName,
+          orderPhone: o.customerPhone,
+          custName: customer.name,
+          custPhone: customer.phone,
+        );
+      }).toList();
       filtered.sort((a, b) => b.orderDate.compareTo(a.orderDate));
       if (mounted) {
         setState(() {
@@ -136,6 +151,8 @@ class _CustomerScreenState extends State<CustomerScreen> {
       initialPhone = initialPhone.substring(4);
     } else if (initialPhone.startsWith('+62')) {
       initialPhone = initialPhone.substring(3);
+    } else if (initialPhone.startsWith('62') && initialPhone.length >= 10) {
+      initialPhone = initialPhone.substring(2);
     } else if (initialPhone.startsWith('0')) {
       initialPhone = initialPhone.substring(1);
     }
@@ -145,6 +162,10 @@ class _CustomerScreenState extends State<CustomerScreen> {
     List<Customer> liveSuggestions = [];
     bool isExactDuplicate = false;
     String duplicateNameFound = '';
+    bool isPhoneDuplicate = false;
+    String duplicatePhoneOwner = '';
+    Customer? duplicatePhoneCustomer;
+    bool isSaving = false;
 
     final result = await showDialog<dynamic>(
       context: context,
@@ -332,8 +353,71 @@ class _CustomerScreenState extends State<CustomerScreen> {
                           prefixIcon: const Icon(Icons.phone_rounded, size: 20),
                           border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFCBD5E1))),
                           enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFFE2E8F0))),
+                          errorText: isPhoneDuplicate ? 'Nomor ini sudah dipakai "$duplicatePhoneOwner"!' : null,
                         ),
+                        onChanged: (val) {
+                          final formatted = DatabaseHelper.formatPhoneForStorage(val);
+                          final norm = DatabaseHelper.normalizePhone(formatted);
+                          setDialogState(() {
+                            if (norm.isEmpty) {
+                              isPhoneDuplicate = false;
+                              duplicatePhoneOwner = '';
+                              duplicatePhoneCustomer = null;
+                            } else {
+                              final matched = _customers.where((c) {
+                                if (customer != null && c.id == customer.id) return false;
+                                return DatabaseHelper.normalizePhone(c.phone) == norm;
+                              }).toList();
+                              if (matched.isNotEmpty) {
+                                isPhoneDuplicate = true;
+                                duplicatePhoneOwner = matched.first.name;
+                                duplicatePhoneCustomer = matched.first;
+                              } else {
+                                isPhoneDuplicate = false;
+                                duplicatePhoneOwner = '';
+                                duplicatePhoneCustomer = null;
+                              }
+                            }
+                          });
+                        },
                       ),
+                      if (isPhoneDuplicate) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFEF2F2),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: const Color(0xFFFECACA)),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              const Icon(Icons.phone_locked_rounded, color: Color(0xFFDC2626), size: 18),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'Nomor WhatsApp ini sudah terdaftar atas nama "$duplicatePhoneOwner". Satu nomor tidak boleh dipakai lebih dari satu pelanggan.',
+                                  style: const TextStyle(fontSize: 11.5, color: Color(0xFF991B1B), height: 1.35),
+                                ),
+                              ),
+                              if (customer == null && duplicatePhoneCustomer != null) ...[
+                                const SizedBox(width: 8),
+                                TextButton(
+                                  onPressed: () => Navigator.pop(dialogCtx, duplicatePhoneCustomer),
+                                  style: TextButton.styleFrom(
+                                    backgroundColor: const Color(0xFF10B981),
+                                    foregroundColor: Colors.white,
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                    minimumSize: Size.zero,
+                                  ),
+                                  child: const Text('Pilih', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 16),
                       const Text('Alamat Lengkap (Opsional)', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: Color(0xFF334155))),
                       const SizedBox(height: 6),
@@ -355,32 +439,60 @@ class _CustomerScreenState extends State<CustomerScreen> {
               ),
               actions: [
                 TextButton(
-                  onPressed: () => Navigator.pop(dialogCtx, null),
+                  onPressed: isSaving ? null : () => Navigator.pop(dialogCtx, null),
                   child: const Text('Batal', style: TextStyle(color: Color(0xFF64748B))),
                 ),
                 ElevatedButton(
-                  onPressed: () async {
-                    final trimmedName = nameController.text.trim();
-                    if (trimmedName.isEmpty) {
-                      return;
-                    }
+                  onPressed: isSaving
+                      ? null
+                      : () async {
+                          final trimmedName = nameController.text.trim();
+                          if (trimmedName.isEmpty) {
+                            return;
+                          }
 
-                    // Cek apakah nama sudah digunakan (case-insensitive)
-                    final isDuplicate = await _db.checkIfCustomerNameExists(
-                      trimmedName,
-                      excludeId: customer?.id,
-                    );
+                          setDialogState(() => isSaving = true);
 
-                    if (isDuplicate) {
-                      setDialogState(() {
-                        isExactDuplicate = true;
-                        duplicateNameFound = trimmedName;
-                      });
-                      return;
-                    }
+                          // Cek apakah nama sudah digunakan (case-insensitive)
+                          final isDuplicate = await _db.checkIfCustomerNameExists(
+                            trimmedName,
+                            excludeId: customer?.id,
+                          );
+                          if (!ctx.mounted) return;
 
-                    Navigator.pop(dialogCtx, true);
-                  },
+                          if (isDuplicate) {
+                            setDialogState(() {
+                              isSaving = false;
+                              isExactDuplicate = true;
+                              duplicateNameFound = trimmedName;
+                            });
+                            return;
+                          }
+
+                          // Cek apakah nomor HP sudah digunakan pelanggan lain (anti-collision)
+                          final candidatePhone = DatabaseHelper.formatPhoneForStorage(phoneController.text);
+                          if (DatabaseHelper.normalizePhone(candidatePhone).isNotEmpty) {
+                            final existingPhoneOwner = await _db.getCustomerByPhone(
+                              candidatePhone,
+                              excludeId: customer?.id,
+                            );
+                            if (!ctx.mounted) return;
+                            if (existingPhoneOwner != null) {
+                              final ownerName = DbEncryptionHelper.decrypt(existingPhoneOwner['name']?.toString() ?? '');
+                              setDialogState(() {
+                                isSaving = false;
+                                isPhoneDuplicate = true;
+                                duplicatePhoneOwner = ownerName;
+                                duplicatePhoneCustomer = Customer.fromMap(existingPhoneOwner);
+                              });
+                              return;
+                            }
+                          }
+
+                          if (dialogCtx.mounted) {
+                            Navigator.pop(dialogCtx, true);
+                          }
+                        },
                   style: ElevatedButton.styleFrom(
                     backgroundColor: primaryColor,
                     foregroundColor: Colors.white,
@@ -396,6 +508,8 @@ class _CustomerScreenState extends State<CustomerScreen> {
       },
     );
 
+    if (!mounted) return;
+
     // If an existing customer was selected from the preview dropdown:
     if (result is Customer) {
       setState(() {
@@ -406,11 +520,7 @@ class _CustomerScreenState extends State<CustomerScreen> {
     }
 
     if (result == true) {
-      String finalPhone = phoneController.text.trim();
-      if (finalPhone.isNotEmpty) {
-        if (finalPhone.startsWith('0')) finalPhone = finalPhone.substring(1);
-        finalPhone = '+62$finalPhone';
-      }
+      final finalPhone = DatabaseHelper.formatPhoneForStorage(phoneController.text);
 
       if (customer == null) {
         await _db.insertCustomer(Customer(
@@ -420,11 +530,13 @@ class _CustomerScreenState extends State<CustomerScreen> {
           createdAt: DateTime.now(),
         ).toMap());
       } else {
-        await _db.updateCustomer(customer.copyWith(
-          name: nameController.text.trim(),
-          phone: finalPhone,
-          address: addressController.text.trim(),
-        ).toMap());
+        final trimmedAddr = addressController.text.trim();
+        await _db.updateCustomer({
+          'id': customer.id,
+          'name': DbEncryptionHelper.encrypt(nameController.text.trim()),
+          'phone': DbEncryptionHelper.encrypt(finalPhone),
+          'address': trimmedAddr.isNotEmpty ? DbEncryptionHelper.encrypt(trimmedAddr) : null,
+        });
       }
 
       if (mounted) {
@@ -523,9 +635,10 @@ class _CustomerScreenState extends State<CustomerScreen> {
     }
 
     bool sentOnline = false;
+    bool alreadyHandledByBackend = false;
     String statusNote = '';
 
-    // 1. Try sending via Python Backend WA Bridge API
+    // 1. Try sending via Backend WA Bridge API
     try {
       final base = MachineStatusService.instance.dashboardUrl;
       final cleanBase = base.endsWith('/') ? base.substring(0, base.length - 1) : base;
@@ -540,22 +653,26 @@ class _CustomerScreenState extends State<CustomerScreen> {
         }),
       ).timeout(const Duration(seconds: 8));
 
-      if (resp.statusCode == 200) {
-        final data = json.decode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
-        if (data['success'] == true) {
-          sentOnline = true;
-        } else {
-          statusNote = data['error'] ?? 'WhatsApp belum tersambung';
-        }
+      Map<String, dynamic> data = {};
+      try {
+        data = json.decode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+      } catch (_) {}
+
+      if (resp.statusCode == 200 && data['success'] == true) {
+        sentOnline = true;
       } else {
-        statusNote = 'Server HTTP ${resp.statusCode}';
+        // Backend already queued into wa_outbox (queued: true) or permanently rejected invalid number (skipped: true)
+        if (data['queued'] == true || data['skipped'] == true || resp.statusCode == 500 || resp.statusCode == 400) {
+          alreadyHandledByBackend = true;
+        }
+        statusNote = data['error']?.toString() ?? 'Server HTTP ${resp.statusCode}';
       }
     } catch (e) {
       statusNote = 'Layanan offline';
     }
 
-    // 2. Only queue to SQLite wa_outbox if sending online failed (prevents double messages)
-    if (!sentOnline) {
+    // 2. Only queue to SQLite wa_outbox if backend itself was unreachable (prevents double outbox rows!)
+    if (!sentOnline && !alreadyHandledByBackend) {
       try {
         final db = await _db.database;
         await db.insert('wa_outbox', {
@@ -2245,8 +2362,9 @@ class _CustomerScreenState extends State<CustomerScreen> {
                   final int storeLifetime = (stats['store_item_count_lifetime'] as num?)?.toInt() ?? customer.storeItemCountLifetime;
                   final int ironLifetime = (stats['iron_count_lifetime'] as num?)?.toInt() ?? customer.ironCountLifetime;
                   final int spentLifetime = (stats['total_spent_lifetime'] as num?)?.toInt() ?? customer.totalSpentLifetime;
-                  final int threshold = (stats['loyalty_threshold'] as num?)?.toInt() ?? 5;
+                  final int threshold = ((stats['loyalty_threshold'] as num?)?.toInt() ?? 5).clamp(1, 50);
                   final bool canClaim = stats['can_claim_reward'] == true;
+                  final int availableRewards = (stats['available_rewards'] as num?)?.toInt() ?? (activeStamps ~/ threshold);
 
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2360,8 +2478,8 @@ class _CustomerScreenState extends State<CustomerScreen> {
                               children: [
                                 Text(
                                   canClaim
-                                      ? '🎁 Kupon siap digunakan: Tersedia 1x Cuci Gratis di kasir POS!'
-                                      : 'Kurang ${threshold - activeStamps}x cuci lagi untuk dapat 1x gratis',
+                                      ? '🎁 Kupon siap digunakan: Tersedia ${availableRewards > 0 ? availableRewards : 1}x Cuci Gratis di kasir POS!'
+                                      : 'Kurang ${(threshold - activeStamps).clamp(1, threshold)}x cuci lagi untuk dapat 1x gratis',
                                   style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w700,
@@ -2766,7 +2884,19 @@ class _CustomerScreenState extends State<CustomerScreen> {
   // TRANSFER KUPON ANTAR PROFIL PELANGGAN
   // =========================================================
   Future<void> _openCouponTransferDialog(Customer customer, int activeStamps) async {
-    final otherCustomers = _customers.where((c) => c.id != customer.id).toList();
+    // Re-read fresh balances from SQLite before opening so partner coupon counts are never stale
+    final freshRows = await _db.getAllCustomers();
+    final freshCustomers = freshRows.map((e) => Customer.fromMap(e)).toList();
+    final freshSelfStats = await _db.getCustomerFullStats(
+      customerId: customer.id,
+      name: customer.name,
+      phone: customer.phone,
+    );
+    final int currentActiveStamps =
+        (freshSelfStats['wash_count_active'] as num?)?.toInt() ?? activeStamps;
+    if (!mounted) return;
+
+    final otherCustomers = freshCustomers.where((c) => c.id != customer.id).toList();
     if (otherCustomers.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -2793,8 +2923,10 @@ class _CustomerScreenState extends State<CustomerScreen> {
     bool isPasswordObscure = true;
     String? passwordErrorMessage;
 
-    showDialog(
+    try {
+    await showDialog(
       context: context,
+      barrierDismissible: false,
       builder: (dialogCtx) {
         return StatefulBuilder(
           builder: (sbContext, setDialogState) {
@@ -2803,9 +2935,9 @@ class _CustomerScreenState extends State<CustomerScreen> {
 
             final int sourceAvailable = isTaking
                 ? (selectedPartner?.washCountActive ?? 0)
-                : activeStamps;
+                : currentActiveStamps;
             final int destAvailable = isTaking
-                ? activeStamps
+                ? currentActiveStamps
                 : (selectedPartner?.washCountActive ?? 0);
 
             if (sourceAvailable > 0 && transferAmount > sourceAvailable) {
@@ -2977,6 +3109,17 @@ class _CustomerScreenState extends State<CustomerScreen> {
                         onChanged: (val) {
                           setDialogState(() {
                             filterSearch = val;
+                            final q = val.trim().toLowerCase();
+                            final filteredNow = q.isEmpty
+                                ? otherCustomers
+                                : otherCustomers
+                                    .where((c) => c.name.toLowerCase().contains(q) || c.phone.contains(q))
+                                    .toList();
+                            if (selectedPartner != null &&
+                                !filteredNow.any((c) => c.id == selectedPartner!.id)) {
+                              selectedPartner = filteredNow.length == 1 ? filteredNow.first : null;
+                              transferAmount = 1;
+                            }
                           });
                         },
                       ),
@@ -3354,10 +3497,12 @@ class _CustomerScreenState extends State<CustomerScreen> {
                           );
 
                           if (backendRes['success'] != true) {
-                            setDialogState(() {
-                              isProcessing = false;
-                              passwordErrorMessage = backendRes['error'] ?? 'Otorisasi gagal atau password admin salah.';
-                            });
+                            if (dialogCtx.mounted) {
+                              setDialogState(() {
+                                isProcessing = false;
+                                passwordErrorMessage = backendRes['error'] ?? 'Otorisasi gagal atau password admin salah.';
+                              });
+                            }
                             return;
                           }
 
@@ -3403,6 +3548,9 @@ class _CustomerScreenState extends State<CustomerScreen> {
         );
       },
     );
+    } finally {
+      passwordController.dispose();
+    }
   }
 
   // =========================================================
@@ -3791,6 +3939,8 @@ class _CustomerScreenState extends State<CustomerScreen> {
         paidAmount: order.paidAmount,
         isPaid: order.isPaid,
         customerKuponStr: customerKuponStr,
+        cashReceived: order.cashReceived,
+        changeAmount: order.changeAmount,
       );
 
       final res = await MachineStatusService.instance.sendCustomWa(

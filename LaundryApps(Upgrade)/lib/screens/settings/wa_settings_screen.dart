@@ -23,6 +23,9 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
   String? _pushname;
   String? _qrCodeBase64;
   String? _qrMessage;
+  String _waState = 'idle';
+  String? _waError;
+  bool _needsRelogin = false;
   Timer? _qrRefreshTimer;
 
   // Default Template Constants (Selalu terisi & bisa diedit / reset)
@@ -226,6 +229,9 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
           _connected = isNowConnected;
           _phone = status['phone'];
           _pushname = status['pushname'];
+          _waState = (status['state'] ?? (isNowConnected ? 'ready' : 'idle')).toString();
+          _waError = status['error']?.toString();
+          _needsRelogin = status['needs_relogin'] == true;
           _isLoading = false;
         });
       }
@@ -244,6 +250,15 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
               _qrCodeBase64 = null;
             }
             _qrMessage = data['message'];
+            if (data['state'] != null) {
+              _waState = data['state'].toString();
+            }
+            if (data['needs_relogin'] != null) {
+              _needsRelogin = data['needs_relogin'] == true;
+            }
+            if (data['error'] != null) {
+              _waError = data['error'].toString();
+            }
           });
         }
       }
@@ -254,6 +269,30 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
           _connected = false;
         });
       }
+    }
+  }
+
+  Future<void> _openWhatsAppWeb() async {
+    if (mounted) {
+      setState(() {
+        _waState = 'initializing';
+        _waError = null;
+        _qrMessage = 'Membuka jendela QR WhatsApp Web...';
+      });
+    }
+    final res = await _statusService.openWhatsAppWebGUI();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(res['message'] ?? 'Membuka jendela WhatsApp Web...'),
+          backgroundColor: res['success'] == true ? const Color(0xFF10B981) : Colors.red,
+        ),
+      );
+      Future.delayed(const Duration(seconds: 2), () {
+        if (mounted && !_connected) {
+          _loadWaStatus();
+        }
+      });
     }
   }
 
@@ -609,17 +648,7 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
                                 children: [
                                   Expanded(
                                     child: ElevatedButton.icon(
-                                      onPressed: () async {
-                                        final res = await _statusService.openWhatsAppWebGUI();
-                                        if (mounted) {
-                                          ScaffoldMessenger.of(context).showSnackBar(
-                                            SnackBar(
-                                              content: Text(res['message'] ?? 'Membuka jendela WhatsApp Web...'),
-                                              backgroundColor: res['success'] == true ? const Color(0xFF10B981) : Colors.red,
-                                            ),
-                                          );
-                                        }
-                                      },
+                                      onPressed: _openWhatsAppWeb,
                                       icon: const Icon(Icons.open_in_new_rounded, color: Colors.white, size: 15),
                                       label: const Text('Buka WhatsApp Web', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12)),
                                       style: ElevatedButton.styleFrom(
@@ -693,14 +722,52 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
                                         height: 240,
                                       ),
                                     )
-                                  : const Column(
-                                      mainAxisAlignment: MainAxisAlignment.center,
-                                      children: [
-                                        CircularProgressIndicator(),
-                                        SizedBox(height: 16),
-                                        Text('Sedang memuat QR code...', style: TextStyle(fontSize: 12, color: Colors.grey)),
-                                      ],
-                                    ),
+                                  : (_waState == 'initializing'
+                                      ? const Column(
+                                          mainAxisAlignment: MainAxisAlignment.center,
+                                          children: [
+                                            CircularProgressIndicator(),
+                                            SizedBox(height: 16),
+                                            Text('Menyiapkan QR code WhatsApp Web...', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                                          ],
+                                        )
+                                      : Column(
+                                          mainAxisAlignment: MainAxisAlignment.center,
+                                          children: [
+                                            Icon(
+                                              _waState == 'error' ? Icons.error_outline_rounded : Icons.qr_code_2_rounded,
+                                              size: 48,
+                                              color: _waState == 'error' ? const Color(0xFFEF4444) : const Color(0xFF64748B),
+                                            ),
+                                            const SizedBox(height: 12),
+                                            Text(
+                                              _waState == 'error'
+                                                  ? 'Gagal memuat sesi WhatsApp lama'
+                                                  : (_needsRelogin ? 'Sesi WhatsApp perlu login ulang' : 'QR belum dibuka'),
+                                              textAlign: TextAlign.center,
+                                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF334155)),
+                                            ),
+                                            if (_waError != null && _waError!.trim().isNotEmpty) ...[
+                                              const SizedBox(height: 6),
+                                              Text(
+                                                _waError!,
+                                                textAlign: TextAlign.center,
+                                                style: const TextStyle(fontSize: 11, color: Color(0xFF991B1B)),
+                                              ),
+                                            ],
+                                            const SizedBox(height: 14),
+                                            ElevatedButton.icon(
+                                              onPressed: _openWhatsAppWeb,
+                                              icon: const Icon(Icons.qr_code_scanner_rounded, size: 16, color: Colors.white),
+                                              label: const Text('Buka QR & Login', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                                              style: ElevatedButton.styleFrom(
+                                                backgroundColor: const Color(0xFF10B981),
+                                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                                elevation: 0,
+                                              ),
+                                            ),
+                                          ],
+                                        )),
                             ),
                           ),
                         ] else ...[
@@ -1129,6 +1196,8 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
                               '{tanggal}',
                               '{detail_layanan}',
                               '{total_tagihan}',
+                              '{uang_bayar}',
+                              '{uang_kembalian}',
                               '{status_bayar}',
                               '{kupon_cuci}',
                             ],
@@ -1643,6 +1712,8 @@ class _WaSettingsScreenState extends State<WaSettingsScreen> {
         .replaceAll('{jam_selesai}', '15:30')
         .replaceAll('{layanan}', 'Cuci Kiloan Reguler (4 Kg)')
         .replaceAll('{total}', 'Rp 38.000')
+        .replaceAll('{uang_bayar}', 'Rp 50.000')
+        .replaceAll('{uang_kembalian}', 'Rp 12.000')
         .replaceAll('{status}', 'Selesai & Bersih')
         .replaceAll('{toko}', store)
         .replaceAll('{laundry}', store)

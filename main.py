@@ -114,7 +114,8 @@ def machines_json():
         state_display = parts[1]
 
         # Always check Tuya hardware online/offline status for dryers, even when customer order is assigned!
-        if key == "pengering":
+        m_type_lower = str(m.get("machine_type") or "").lower()
+        if key == "pengering" or m_type_lower == "pengering":
             try:
                 tuya_stat = tuya_manager.get_cached_dryer_status(m.get("name"))
                 if not tuya_stat:
@@ -167,7 +168,9 @@ def machines_json():
             "status": status_ready,
             "customer_name": customer.get("name"),
             "customer_phone": customer.get("phone"),
+            "order_id": customer.get("order_id"),
             "wa_sent": machine_manager.is_wa_completion_sent(sensor),
+            "last_release_reason": machine_manager.get_last_release_reason(sensor),
             "other_machines": machine_manager.get_other_active_machines(sensor),
             "is_last_machine": machine_manager.is_last_machine_for_customer(sensor),
             "is_offline": is_offline,
@@ -449,22 +452,26 @@ def api_machine_start():
         return jsonify({"error": "Machine in cooldown", "bypass_available": True}), 423
 
     duration_minutes = data.get('duration')
-    if duration_minutes is None or duration_minutes <= 0:
-        # If not specified, use full cycle duration based on machine category
-        config = lg_manager.load_lg_config()
-        if 'pengering' in entity.lower() or 'dry' in entity.lower() or 'kering' in entity.lower():
-            duration_minutes = config.get('dryer_duration_minutes', 45)
-        else:
-            duration_minutes = config.get('washer_duration_minutes', 40)
+    if duration_minutes is not None:
+        try:
+            duration_seconds = max(0, int(duration_minutes) * 60)
+        except Exception:
+            duration_seconds = 300
+    else:
+        # Omitted duration: pass 0 so start_machine_monitoring resolves dryer_always_on / dryer_duration / offline washer,
+        # OR use 300s (5-min booking) for online LG washers
+        duration_seconds = 300
 
     res, code = machine_manager.start_machine_monitoring(
         entity,
         customer_name=data.get('customer_name'),
         customer_phone=data.get('customer_phone'),
         source=data.get('source', 'customer'),
-        duration_seconds=duration_minutes * 60,
+        duration_seconds=duration_seconds,
         order_id=data.get('order_id')
     )
+    if code >= 400:
+        return jsonify({"error": res, "message": res}), code
     return jsonify({"message": res}), code
 
 
@@ -512,8 +519,18 @@ def api_machine_replace():
     new_name = data.get('new_customer_name', 'Pelanggan')
     new_phone = data.get('new_customer_phone')
     prev_phone = data.get('previous_customer_phone')
-    send_wa = data.get('send_wa_to_previous', False)
+    send_wa = bool(data.get('send_wa_to_previous', False))
     wa_msg = data.get('wa_message')
+    new_order_id = data.get('new_order_id') or data.get('order_id')
+    force_send_wa = bool(data.get('force_send_wa', False))
+    duration_minutes = data.get('duration')
+    if duration_minutes is not None:
+        try:
+            duration_seconds = max(0, int(duration_minutes) * 60)
+        except Exception:
+            duration_seconds = 300
+    else:
+        duration_seconds = 300
 
     res, code = machine_manager.replace_customer(
         entity,
@@ -521,8 +538,13 @@ def api_machine_replace():
         new_customer_phone=new_phone,
         send_wa_to_previous=send_wa,
         wa_message=wa_msg,
-        previous_customer_phone=prev_phone
+        previous_customer_phone=prev_phone,
+        new_order_id=new_order_id,
+        force_send_wa=force_send_wa,
+        duration_seconds=duration_seconds,
     )
+    if code >= 400:
+        return jsonify({"error": res, "message": res}), code
     return jsonify({"message": res}), code
 
 
@@ -536,7 +558,8 @@ def api_machine_finish():
         "entity_id": "Mesin_Cuci_2",
         "send_wa": true,
         "wa_message": null,
-        "customer_phone": "08123456789"
+        "customer_phone": "08123456789",
+        "force_send_wa": false
     }
     """
     data = request.get_json(silent=True) or {}
@@ -545,15 +568,17 @@ def api_machine_finish():
     if not entity:
         return jsonify({"error": "Invalid machine"}), 400
 
-    send_wa = data.get('send_wa', True)
+    send_wa = bool(data.get('send_wa', True))
     wa_msg = data.get('wa_message')
     cust_phone = data.get('customer_phone')
+    force_send_wa = bool(data.get('force_send_wa', False))
 
     res, code = machine_manager.finish_and_notify(
         entity,
         send_wa=send_wa,
         wa_message=wa_msg,
-        customer_phone=cust_phone
+        customer_phone=cust_phone,
+        force_send_wa=force_send_wa,
     )
     return jsonify({"message": res}), code
 
@@ -1782,6 +1807,7 @@ def api_orders_calculate():
 def api_orders_create():
     """Atomically calculate, validate, and create order in database."""
     data = request.get_json() or {}
+    cust_id = data.get('customer_id')
     cust_name = data.get('customer_name', '')
     cust_phone = data.get('customer_phone', '')
     items = data.get('items', [])
@@ -1791,6 +1817,8 @@ def api_orders_create():
     is_paid = data.get('is_paid')
     assigned_machine_id = data.get('assigned_machine_id')
     order_date = data.get('order_date')
+    cash_received = data.get('cash_received', 0)
+    change_amount = data.get('change_amount', 0)
 
     order, err = database.create_order(
         customer_name=cust_name,
@@ -1801,7 +1829,10 @@ def api_orders_create():
         paid_amount=paid_amount,
         is_paid=is_paid,
         assigned_machine_id=assigned_machine_id,
-        order_date=order_date
+        order_date=order_date,
+        cash_received=cash_received,
+        change_amount=change_amount,
+        customer_id=cust_id
     )
     if err:
         return jsonify({"success": False, "error": err}), 400
@@ -1815,8 +1846,13 @@ def api_orders_update_payment(order_id):
     paid_amount = data.get('paid_amount', 0)
     payment_method = data.get('payment_method', 'Tunai / Cash')
     is_paid = data.get('is_paid')
+    cash_received = data.get('cash_received')
+    change_amount = data.get('change_amount')
 
-    res, err = database.update_order_payment(order_id, paid_amount, payment_method, is_paid=is_paid)
+    res, err = database.update_order_payment(
+        order_id, paid_amount, payment_method,
+        is_paid=is_paid, cash_received=cash_received, change_amount=change_amount
+    )
     if err:
         return jsonify({"success": False, "error": err}), 400
     return jsonify({"success": True, "order": res})

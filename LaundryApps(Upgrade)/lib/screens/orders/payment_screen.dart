@@ -253,10 +253,16 @@ class _PaymentScreenState extends State<PaymentScreen> {
         methodStr = 'Belum Lunas';
       }
 
+      final changeAmount = (_paymentStatus == 'lunas' && _paymentMethod == 'cash' && _cashReceived >= widget.order.totalAmount)
+          ? (_cashReceived - widget.order.totalAmount)
+          : 0;
+
       final updatedOrder = widget.order.copyWith(
         isPaid: isPaidFlag,
         paidAmount: paidAmt,
         paymentMethod: methodStr,
+        cashReceived: (_paymentMethod == 'cash' && _paymentStatus != 'piutang') ? _cashReceived : 0,
+        changeAmount: changeAmount,
         qrisUrl: _qrisUrl,
         qrisId: _qrisId,
         paymentTimestamp: DateTime.now(),

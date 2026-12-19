@@ -81,19 +81,9 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
       final list = await DatabaseHelper.instance.getAllMachines();
       if (mounted) {
         setState(() {
+          // DatabaseHelper.getAllMachines() already preserves sort_order (or natural numbering if uninitialized)
           _setupWashingMachines = list.where((m) => m.machineType == 'cuci').toList();
-          _setupWashingMachines.sort((a, b) {
-            final numA = _extractMachineNumber(a);
-            final numB = _extractMachineNumber(b);
-            return numA.compareTo(numB);
-          });
-          
           _setupDryers = list.where((m) => m.machineType == 'pengering').toList();
-          _setupDryers.sort((a, b) {
-            final numA = _extractMachineNumber(a);
-            final numB = _extractMachineNumber(b);
-            return numA.compareTo(numB);
-          });
         });
       }
     } catch (_) {}
@@ -421,8 +411,9 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           list.add(MachineModel(
             name: displayName,
             machineType: 'cuci',
-            url: '',
-            key: name,
+            url: name,
+            key: 'cuci',
+            provider: 'lg_thinq',
             createdAt: DateTime.now(),
           ));
         }
@@ -443,7 +434,9 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           } else {
             // merge unique
             for (final f in list) {
-              if (!_setupWashingMachines.any((m) => m.key == f.key)) {
+              if (!_setupWashingMachines.any((m) =>
+                  (m.url.isNotEmpty && m.url != '-' && m.url.toLowerCase() == f.url.toLowerCase()) ||
+                  m.name.trim().toLowerCase() == f.name.trim().toLowerCase())) {
                 _setupWashingMachines.add(f);
               }
             }
@@ -481,13 +474,15 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
 
         final List<MachineModel> list = [];
         for (final item in tuyaDevices) {
-          final devId = item['id'] ?? '';
-          final devName = item['name'] ?? 'Pengering';
+          final devId = (item['id'] ?? '').toString().trim();
+          final devName = (item['name'] ?? 'Pengering').toString().trim();
           list.add(MachineModel(
             name: devName,
             machineType: 'pengering',
-            url: devId,
-            key: devId,
+            url: devName.replaceAll(' ', '_'),
+            key: 'pengering',
+            provider: 'tuya',
+            externalId: devId,
             createdAt: DateTime.now(),
           ));
         }
@@ -508,7 +503,10 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           } else {
             // merge unique
             for (final f in list) {
-              if (!_setupDryers.any((m) => m.url == f.url)) {
+              final fExt = (f.externalId ?? '').trim();
+              if (!_setupDryers.any((m) =>
+                  (fExt.isNotEmpty && (m.externalId ?? '').trim() == fExt) ||
+                  (m.url.isNotEmpty && m.url != '-' && m.url.toLowerCase() == f.url.toLowerCase()))) {
                 _setupDryers.add(f);
               }
             }
@@ -538,29 +536,54 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
       final db = await DatabaseHelper.instance.database;
       await db.transaction((txn) async {
         await txn.delete('machines');
+        int sortOrder = 1;
+        final usedCanons = <String>{};
+        String uniqueName(String raw, String fallbackPrefix) {
+          final base = raw.trim().isEmpty ? '$fallbackPrefix $sortOrder' : raw.trim();
+          var cand = base;
+          var idx = 2;
+          while (!usedCanons.add(MachineStatusService.canonicalKey(cand))) {
+            cand = '$base ($idx)';
+            idx++;
+          }
+          return cand;
+        }
         
-        // Save washing machines
+        // Save washing machines with explicit sort_order, provider, and external_id
         for (final m in _setupWashingMachines) {
+          final extTrim = (m.externalId ?? '').trim();
           await txn.insert('machines', {
             'machine_type': 'cuci',
-            'name': m.name.trim(),
-            'url': m.url,
-            'key': m.key,
+            'name': uniqueName(m.name, 'Mesin Cuci'),
+            'url': m.url.trim().isEmpty ? '-' : m.url.trim(),
+            'key': 'cuci',
+            'provider': m.provider.trim().isEmpty ? 'manual' : m.provider.trim(),
+            'external_id': extTrim.isEmpty ? null : extTrim,
+            'is_active': 1,
+            'sort_order': sortOrder++,
             'created_at': DateTime.now().toIso8601String(),
           });
         }
         
-        // Save dryers
+        // Save dryers with explicit sort_order, provider, and external_id
         for (final m in _setupDryers) {
+          final extTrim = (m.externalId ?? '').trim();
           await txn.insert('machines', {
             'machine_type': 'pengering',
-            'name': m.name.trim(),
-            'url': m.url,
-            'key': m.key,
+            'name': uniqueName(m.name, 'Pengering'),
+            'url': m.url.trim().isEmpty ? '-' : m.url.trim(),
+            'key': 'pengering',
+            'provider': m.provider.trim().isEmpty ? 'manual' : m.provider.trim(),
+            'external_id': extTrim.isEmpty ? null : extTrim,
+            'is_active': 1,
+            'sort_order': sortOrder++,
             'created_at': DateTime.now().toIso8601String(),
           });
         }
       });
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('machines_order_cuci');
+      await prefs.remove('machines_order_pengering');
       debugPrint('[SetupWizard] Saved ${_setupWashingMachines.length} washers and ${_setupDryers.length} dryers to DB.');
     } catch (e) {
       debugPrint('[SetupWizard] Error saving machines to DB: $e');
@@ -850,10 +873,10 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                 itemCount: _setupWashingMachines.length,
                 itemBuilder: (context, idx) {
                   final machine = _setupWashingMachines[idx];
-                  final isManual = machine.key == 'manual';
+                  final isManual = machine.provider == 'manual' && (machine.url == '-' || machine.url.isEmpty);
 
                   return Card(
-                    key: ValueKey('wash_${machine.key}_$idx'),
+                    key: ObjectKey(machine),
                     margin: const EdgeInsets.only(bottom: 8, right: 16),
                     elevation: 1,
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
@@ -879,6 +902,10 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                             machineType: 'cuci',
                             url: machine.url,
                             key: machine.key,
+                            sortOrder: machine.sortOrder,
+                            provider: machine.provider,
+                            externalId: machine.externalId,
+                            isActive: machine.isActive,
                             createdAt: machine.createdAt,
                           );
                         },
@@ -1045,10 +1072,10 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                 itemCount: _setupDryers.length,
                 itemBuilder: (context, idx) {
                   final machine = _setupDryers[idx];
-                  final isManual = machine.key == 'manual';
+                  final isManual = machine.provider == 'manual' && (machine.url == '-' || machine.url.isEmpty);
 
                   return Card(
-                    key: ValueKey('dry_${machine.url}_$idx'),
+                    key: ObjectKey(machine),
                     margin: const EdgeInsets.only(bottom: 8, right: 16),
                     elevation: 1,
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
@@ -1074,6 +1101,10 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                             machineType: 'pengering',
                             url: machine.url,
                             key: machine.key,
+                            sortOrder: machine.sortOrder,
+                            provider: machine.provider,
+                            externalId: machine.externalId,
+                            isActive: machine.isActive,
                             createdAt: machine.createdAt,
                           );
                         },
@@ -1191,8 +1222,9 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                   _setupWashingMachines.add(MachineModel(
                     name: name.trim(),
                     machineType: 'cuci',
-                    url: '',
-                    key: 'manual',
+                    url: '-',
+                    key: 'cuci',
+                    provider: 'manual',
                     createdAt: DateTime.now(),
                   ));
                 });
@@ -1242,8 +1274,9 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                   _setupDryers.add(MachineModel(
                     name: name.trim(),
                     machineType: 'pengering',
-                    url: '',
-                    key: 'manual',
+                    url: '-',
+                    key: 'pengering',
+                    provider: 'manual',
                     createdAt: DateTime.now(),
                   ));
                 });

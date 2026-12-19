@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -18,44 +19,224 @@ class MachineStatusService {
   final ValueNotifier<int> _notifier = ValueNotifier<int>(0);
   bool _hasFetchedOnce = false;
   bool _lastFetchFailed = false;
+  int _consecutiveFetchFailures = 0;
   final Set<int> _activatingIds = {};
   final Set<String> _processingOrderKeys = {};
   final Set<String> _failedOrderKeys = {};
   final Map<String, int> _bookingPriorityEndEpochs = {};
+  final Map<String, Map<String, dynamic>> _activeBookings = {};
+  final Map<String, int> _optimisticGuardUntil = {};
+  int _mutationEpoch = 0;
   String _lastLoggedActiveState = '';
 
+  static const Set<String> _nonRunningRunStates = {
+    '',
+    '-',
+    'idle',
+    'completed',
+    'end',
+    'finish',
+    'finished',
+    'ready',
+    'standby',
+    'initial',
+    'unknown',
+    'error',
+    'error_occurred',
+    'fault',
+    'diagnosis',
+    'stop',
+    'offline',
+    'offline (terputus)',
+    'relay on',
+    'power off',
+    'power_off',
+  };
+
+  static bool isEntryRunning(Map entry) {
+    if (entry['is_completed'] == true) return false;
+    final st = (entry['state'] ?? 'Ready').toString().trim().toUpperCase();
+    final rs = (entry['run_state'] ?? 'Idle').toString().trim().toLowerCase();
+    if (rs.contains('pause') || st.contains('PAUSE')) return false;
+    if (rs.contains('booking') || st.contains('BOOKING')) return false;
+    if (_nonRunningRunStates.contains(rs)) {
+      return st == 'RUNNING' || st == 'RUN';
+    }
+    return st == 'RUNNING' || st == 'RUN' || rs.isNotEmpty;
+  }
+
+  static String canonicalKey(String machineName) {
+    return machineName
+        .trim()
+        .toLowerCase()
+        .replaceFirst(RegExp(r'^sensor\.'), '')
+        .replaceAll(' ', '_');
+  }
+
+  /// Rewrites `localhost` and legacy `azima.local` hosts to explicit IPv4 `127.0.0.1`,
+  /// adds missing `http://` scheme, strips trailing `/api`, and ensures trailing `/`
+  /// so Windows never wastes 1-2s per HTTP call attempting IPv6 `::1` first.
+  static String normalizeLocalBackendUrl(String url) {
+    var trimmed = url.trim();
+    if (trimmed.isEmpty) return 'http://127.0.0.1:5001/';
+    if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(trimmed)) {
+      trimmed = 'http://$trimmed';
+    }
+    try {
+      var uri = Uri.parse(trimmed);
+      final hostLow = uri.host.toLowerCase();
+      if (hostLow == 'localhost' || hostLow == 'azima.local') {
+        uri = uri.replace(host: '127.0.0.1');
+      }
+      var path = uri.path;
+      if (RegExp(r'^/api/?$', caseSensitive: false).hasMatch(path)) {
+        path = '/';
+      } else if (!path.endsWith('/')) {
+        path = '$path/';
+      }
+      return uri.replace(path: path).toString();
+    } catch (_) {
+      final replaced = trimmed
+          .replaceAll(RegExp(r'localhost', caseSensitive: false), '127.0.0.1')
+          .replaceAll(RegExp(r'azima\.local', caseSensitive: false), '127.0.0.1');
+      return replaced.endsWith('/') ? replaced : '$replaced/';
+    }
+  }
+
+  Map<String, Map<String, dynamic>> get activeBookings =>
+      Map.unmodifiable(_activeBookings);
+
+  void registerActiveBooking({
+    required String machineName,
+    required int machineId,
+    required String customerName,
+    int? orderId,
+  }) {
+    final key = canonicalKey(machineName);
+    if (key.isEmpty) return;
+    _activeBookings[key] = {
+      'machineName': machineName,
+      'machineId': machineId,
+      'customerName': customerName,
+      'orderId': orderId,
+      'createdAt': DateTime.now().millisecondsSinceEpoch,
+    };
+  }
+
+  void clearActiveBooking(String machineName) {
+    final key = canonicalKey(machineName);
+    if (key.isEmpty) return;
+    _activeBookings.remove(key);
+  }
+
+  @visibleForTesting
+  void resetForTesting() {
+    _states.clear();
+    _targetEndEpochs.clear();
+    _bookingPriorityEndEpochs.clear();
+    _activeBookings.clear();
+    _optimisticGuardUntil.clear();
+    _activatingIds.clear();
+    _processingOrderKeys.clear();
+    _failedOrderKeys.clear();
+    _mutationEpoch = 0;
+    _hasFetchedOnce = false;
+    _lastFetchFailed = false;
+    _consecutiveFetchFailures = 0;
+    _hasConnectivityChecked = false;
+    _consecutiveConnectivityFailures = 0;
+    _internetOk = false;
+    _thinqOk = false;
+    _bardiOk = false;
+    _waOk = false;
+  }
+
+  @visibleForTesting
+  void setConnectivityForTesting({
+    bool checked = true,
+    bool internetOk = true,
+    bool thinqOk = true,
+    bool bardiOk = true,
+    bool waOk = true,
+  }) {
+    _hasConnectivityChecked = checked;
+    _internetOk = internetOk;
+    _thinqOk = thinqOk;
+    _bardiOk = bardiOk;
+    _waOk = waOk;
+  }
+
+  @visibleForTesting
+  int get currentMutationEpochForTesting => _mutationEpoch;
+
+  @visibleForTesting
+  void setUrlsForTesting(String url) {
+    final trimmed = url.trim().replaceAll(RegExp(r'/+$'), '');
+    _baseUrl = '$trimmed/';
+    _dashboardUrl = trimmed;
+  }
+
+  @visibleForTesting
+  void applyFetchedDataForTesting(Map<String, dynamic> data, {int? fetchEpoch}) {
+    _applyFetchedData(data, fetchEpoch: fetchEpoch);
+    _notifier.value++;
+  }
+
+  /// Unified case-insensitive & canonical lookup for a machine's latest state map.
+  Map<String, dynamic>? getMachineStateEntry(String machineName) {
+    final trimmed = machineName.trim();
+    if (trimmed.isEmpty) return null;
+    final canon = canonicalKey(trimmed);
+    final rawName = trimmed.replaceFirst(RegExp(r'^sensor\.', caseSensitive: false), '');
+    final underscoreName = rawName.replaceAll(' ', '_');
+    final spaceName = rawName.replaceAll('_', ' ');
+    final direct = _states[underscoreName] ??
+        _states[spaceName] ??
+        _states[trimmed] ??
+        _states['sensor.$underscoreName'] ??
+        _states[canon] ??
+        _states['sensor.$canon'];
+    if (direct is Map) {
+      return Map<String, dynamic>.from(direct);
+    }
+    for (final entry in _states.entries) {
+      if (canonicalKey(entry.key) == canon && entry.value is Map) {
+        return Map<String, dynamic>.from(entry.value as Map);
+      }
+    }
+    return null;
+  }
+
   void setBookingPriority(String machineName, {int durationSeconds = 300}) {
-    final norm = machineName.toLowerCase().replaceAll(' ', '_');
-    final space = machineName.toLowerCase().replaceAll('_', ' ');
+    final canon = canonicalKey(machineName);
+    if (canon.isEmpty) return;
+    final space = canon.replaceAll('_', ' ');
     final end = DateTime.now().millisecondsSinceEpoch + (durationSeconds * 1000);
-    _bookingPriorityEndEpochs[machineName.toLowerCase()] = end;
-    _bookingPriorityEndEpochs[norm] = end;
+    _bookingPriorityEndEpochs[machineName.trim().toLowerCase()] = end;
+    _bookingPriorityEndEpochs[canon] = end;
     _bookingPriorityEndEpochs[space] = end;
-    _bookingPriorityEndEpochs['sensor.$norm'] = end;
+    _bookingPriorityEndEpochs['sensor.$canon'] = end;
   }
 
   void clearBookingPriority(String machineName) {
-    final norm = machineName.toLowerCase().replaceAll(' ', '_');
-    final space = machineName.toLowerCase().replaceAll('_', ' ');
-    _bookingPriorityEndEpochs.remove(machineName.toLowerCase());
-    _bookingPriorityEndEpochs.remove(norm);
-    _bookingPriorityEndEpochs.remove(space);
-    _bookingPriorityEndEpochs.remove('sensor.$norm');
+    final canon = canonicalKey(machineName);
+    if (canon.isEmpty) return;
+    _bookingPriorityEndEpochs.removeWhere((k, _) => canonicalKey(k) == canon);
   }
 
   bool isBookingPriorityActive(String machineName) {
-    final norm = machineName.toLowerCase().replaceAll(' ', '_');
-    final end = _bookingPriorityEndEpochs[machineName.toLowerCase()] ??
-        _bookingPriorityEndEpochs[norm];
+    final canon = canonicalKey(machineName);
+    final end = _bookingPriorityEndEpochs[canon] ??
+        _bookingPriorityEndEpochs[machineName.trim().toLowerCase()];
     if (end == null) return false;
     final now = DateTime.now().millisecondsSinceEpoch;
     return now < end;
   }
 
   int getBookingPriorityRemainingSeconds(String machineName) {
-    final norm = machineName.toLowerCase().replaceAll(' ', '_');
-    final end = _bookingPriorityEndEpochs[machineName.toLowerCase()] ??
-        _bookingPriorityEndEpochs[norm];
+    final canon = canonicalKey(machineName);
+    final end = _bookingPriorityEndEpochs[canon] ??
+        _bookingPriorityEndEpochs[machineName.trim().toLowerCase()];
     if (end == null) return 0;
     final now = DateTime.now().millisecondsSinceEpoch;
     final diff = (end - now + 999) ~/ 1000;
@@ -72,10 +253,15 @@ class MachineStatusService {
   bool _isWasherKey(String key, [dynamic entry]) {
     final k = key.toLowerCase();
     if (k.contains('cuci') || k.contains('wash')) return true;
-    if (entry is Map) {
-      final mKey = (entry['key'] ?? '').toString().toLowerCase();
-      final mName = (entry['name'] ?? '').toString().toLowerCase();
-      if (mKey == 'cuci' || mName.contains('cuci') || mName.contains('wash')) {
+    final targetEntry = entry is Map ? entry : getMachineStateEntry(key);
+    if (targetEntry is Map) {
+      final mKey = (targetEntry['key'] ?? '').toString().toLowerCase();
+      final mName = (targetEntry['name'] ?? '').toString().toLowerCase();
+      final mProv = (targetEntry['provider'] ?? '').toString().toLowerCase();
+      if (mKey == 'cuci' ||
+          mProv == 'lg_thinq' ||
+          mName.contains('cuci') ||
+          mName.contains('wash')) {
         return true;
       }
     }
@@ -195,6 +381,7 @@ class MachineStatusService {
   }
 
   // v2: Connectivity status
+  bool _hasConnectivityChecked = false;
   bool _internetOk = false;
   bool _thinqOk = false;
   bool _bardiOk = false;
@@ -207,11 +394,14 @@ class MachineStatusService {
   Map<String, dynamic> get states => _states;
   bool get hasFetchedOnce => _hasFetchedOnce;
   bool get lastFetchFailed => _lastFetchFailed;
+  int get consecutiveFetchFailures => _consecutiveFetchFailures;
   Set<int> get activatingIds => _activatingIds;
   Set<String> get processingOrderKeys => _processingOrderKeys;
   Set<String> get failedOrderKeys => _failedOrderKeys;
 
   // v2: Connectivity getters
+  bool get hasConnectivityChecked => _hasConnectivityChecked;
+  bool get isThinqKnownOffline => _hasConnectivityChecked && !_thinqOk;
   bool get internetOk => _internetOk;
   bool get thinqOk => _thinqOk;
   bool get bardiOk => _bardiOk;
@@ -255,6 +445,119 @@ class MachineStatusService {
     _notifier.value++;
   }
 
+  /// Atomically checks and acquires UI locks for both [machineId] and optional
+  /// queue [orderKey]. Returns false if either is already locked.
+  bool tryAcquireOperationLocks(int machineId, {String? orderKey}) {
+    if (isActivating(machineId)) return false;
+    if (orderKey != null &&
+        orderKey.isNotEmpty &&
+        isOrderProcessing(orderKey)) {
+      return false;
+    }
+    setActivating(machineId, true);
+    if (orderKey != null && orderKey.isNotEmpty) {
+      setOrderProcessing(orderKey, true);
+    }
+    return true;
+  }
+
+  /// Releases UI locks previously acquired by [tryAcquireOperationLocks].
+  void releaseOperationLocks(int machineId, {String? orderKey}) {
+    setActivating(machineId, false);
+    if (orderKey != null && orderKey.isNotEmpty) {
+      setOrderProcessing(orderKey, false);
+    }
+  }
+
+  static bool isTimeoutOrTransportError(dynamic e) =>
+      e is TimeoutException || e is SocketException;
+
+  /// Checks live server status after an HTTP timeout to prevent split-brain
+  /// rollback when the backend finished starting/replacing the machine anyway.
+  /// If backend reports `is_starting: true` for this order/customer, polls until
+  /// the in-flight IoT command finishes so we never falsely confirm a failed start!
+  Future<bool> verifyMachineOrderActiveOnServer(
+    String entityId, {
+    int? orderId,
+    String? customerName,
+    @visibleForTesting int maxStartingChecks = 12,
+    @visibleForTesting Duration pollInterval = const Duration(milliseconds: 1200),
+  }) async {
+    final canon = canonicalKey(entityId);
+    final int attempts = maxStartingChecks < 1 ? 1 : maxStartingChecks;
+
+    for (int attempt = 0; attempt < attempts; attempt++) {
+      try {
+        final resp = await http
+            .get(Uri.parse(_baseUrl))
+            .timeout(const Duration(seconds: 6));
+        if (resp.statusCode < 200 || resp.statusCode >= 300) {
+          return false;
+        }
+        final data = _safeJsonDecode(resp.body, statusCode: resp.statusCode);
+        Map<String, dynamic>? matched;
+        for (final entry in data.entries) {
+          if (entry.value is Map && canonicalKey(entry.key) == canon) {
+            matched = Map<String, dynamic>.from(entry.value as Map);
+            break;
+          }
+        }
+        if (matched == null) return false;
+
+        final serverCust = (matched['customer_name'] ?? '').toString().trim();
+        final serverStatus = (matched['status'] ?? '').toString().toLowerCase();
+        final bool isCommittedActive = serverCust.isNotEmpty &&
+            matched['is_completed'] != true &&
+            (serverStatus == 'unready' || isEntryRunning(matched));
+
+        if (isCommittedActive) {
+          if (orderId != null && matched['order_id'] != null) {
+            final serverOrderId = int.tryParse(matched['order_id'].toString());
+            if (serverOrderId != null) {
+              if (serverOrderId == orderId) {
+                _applyFetchedData(data);
+                _notifier.value++;
+                return true;
+              }
+              return false;
+            }
+          }
+          if (customerName != null && customerName.trim().isNotEmpty) {
+            if (serverCust.toLowerCase() == customerName.trim().toLowerCase()) {
+              _applyFetchedData(data);
+              _notifier.value++;
+              return true;
+            }
+            return false;
+          }
+          return false;
+        }
+
+        if (matched['is_starting'] == true) {
+          final stOid = matched['starting_order_id'] != null
+              ? int.tryParse(matched['starting_order_id'].toString())
+              : null;
+          final stName = (matched['starting_customer_name'] ?? '').toString().trim();
+          final bool matchesThisStart = (orderId != null && stOid != null && stOid == orderId) ||
+              (customerName != null &&
+                  customerName.trim().isNotEmpty &&
+                  stName.toLowerCase() == customerName.trim().toLowerCase()) ||
+              (orderId == null && (customerName == null || customerName.trim().isEmpty));
+          if (matchesThisStart && attempt + 1 < attempts) {
+            await Future.delayed(pollInterval);
+            continue;
+          }
+          return false;
+        }
+
+        return false;
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
+  }
+
   void updateMachineStatus(String machineName, String status) {
     final entry = _states[machineName] ?? {};
     final newEntry = Map<String, dynamic>.from(entry is Map ? entry : {});
@@ -274,29 +577,58 @@ class MachineStatusService {
     String? customerPhone,
     String? state,
     String? runState,
+    bool? waSent,
+    bool? isCompleted,
+    int? orderId,
+    bool clearOrderId = false,
+    String? remainTime,
+    bool guardOptimistic = true,
   }) {
-    final underscoreName = machineName.replaceAll(' ', '_');
-    final spaceName = machineName.replaceAll('_', ' ');
-    final entry = _states[underscoreName] ?? _states[spaceName] ?? _states[machineName] ?? {};
-    final newEntry = Map<String, dynamic>.from(entry is Map ? entry : {});
+    _mutationEpoch++;
+    final canon = canonicalKey(machineName);
+    if (guardOptimistic && canon.isNotEmpty) {
+      // Cover full in-flight IoT HTTP timeout (up to 25s) so background polls cannot
+      // resurrect pre-mutation customer names; callers remove this guard in `finally`.
+      _optimisticGuardUntil[canon] = DateTime.now().millisecondsSinceEpoch + 30000;
+    }
+
+    final rawName = machineName.trim().replaceFirst(RegExp(r'^sensor\.', caseSensitive: false), '');
+    final underscoreName = rawName.replaceAll(' ', '_');
+    final spaceName = rawName.replaceAll('_', ' ');
+    final entry = getMachineStateEntry(machineName) ?? <String, dynamic>{};
+    final newEntry = Map<String, dynamic>.from(entry);
     newEntry['status'] = status;
+    if (status.toLowerCase() == 'unready') {
+      newEntry['last_release_reason'] = '';
+    }
     if (customerName != null) newEntry['customer_name'] = customerName;
     if (customerPhone != null) newEntry['customer_phone'] = customerPhone;
     if (state != null) newEntry['state'] = state;
     if (runState != null) newEntry['run_state'] = runState;
+    if (waSent != null) newEntry['wa_sent'] = waSent;
+    if (isCompleted != null) newEntry['is_completed'] = isCompleted;
+    if (clearOrderId) {
+      newEntry['order_id'] = null;
+    } else if (orderId != null) {
+      newEntry['order_id'] = orderId;
+    }
+    if (remainTime != null) newEntry['remain_time'] = remainTime;
 
     _states[machineName] = newEntry;
     _states[underscoreName] = newEntry;
     _states[spaceName] = newEntry;
-    _states['sensor.$machineName'] = newEntry;
+    _states[canon] = newEntry;
+    _states['sensor.$rawName'] = newEntry;
     _states['sensor.$underscoreName'] = newEntry;
     _states['sensor.$spaceName'] = newEntry;
+    _states['sensor.$canon'] = newEntry;
 
     if (newEntry['remain_time'] != null && !_isWasherKey(machineName, newEntry)) {
       final rem = newEntry['remain_time'].toString();
       _syncTargetEndEpoch(machineName, rem);
       _syncTargetEndEpoch(underscoreName, rem);
       _syncTargetEndEpoch(spaceName, rem);
+      _syncTargetEndEpoch(canon, rem);
     }
     _notifier.value++;
   }
@@ -309,10 +641,11 @@ class MachineStatusService {
   Future<void> start() async {
     if (_timer != null) return;
     final prefs = await SharedPreferences.getInstance();
-    _baseUrl = prefs.getString('machines_base_url') ?? _baseUrl;
-    if (_baseUrl.contains('azima.local')) {
-      _baseUrl = _baseUrl.replaceAll('azima.local', '127.0.0.1');
-      await prefs.setString('machines_base_url', _baseUrl);
+    final storedUrl = prefs.getString('machines_base_url') ?? _baseUrl;
+    final normalized = normalizeLocalBackendUrl(storedUrl);
+    _baseUrl = normalized;
+    if (normalized != storedUrl) {
+      await prefs.setString('machines_base_url', normalized);
     }
 
     try {
@@ -341,12 +674,13 @@ class MachineStatusService {
   }
 
   Future<void> setBaseUrl(String url) async {
-    _baseUrl = url;
+    final normalized = normalizeLocalBackendUrl(url);
+    _baseUrl = normalized;
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('machines_base_url', url);
+    await prefs.setString('machines_base_url', normalized);
 
     try {
-      final apiUri = Uri.parse(url);
+      final apiUri = Uri.parse(normalized);
       final port = apiUri.hasPort ? apiUri.port : 5001;
       _dashboardUrl = '${apiUri.scheme}://${apiUri.host}:$port';
     } catch (_) {
@@ -357,32 +691,116 @@ class MachineStatusService {
     _fetchConnectivity();
   }
 
+  void _applyFetchedData(Map<String, dynamic> data, {int? fetchEpoch}) {
+    if (fetchEpoch != null && fetchEpoch != _mutationEpoch) {
+      // Discard stale GET response that started before a newer local mutation.
+      return;
+    }
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _optimisticGuardUntil.removeWhere((_, until) => until <= now);
+
+    final Map<String, Map<String, dynamic>> guardedSnapshots = {};
+    for (final canon in _optimisticGuardUntil.keys) {
+      final existing = _states[canon] ??
+          _states['sensor.$canon'] ??
+          _states[canon.replaceAll('_', ' ')];
+      if (existing is Map) {
+        guardedSnapshots[canon] = Map<String, dynamic>.from(existing);
+      }
+    }
+
+    _states.clear();
+    data.forEach((k, v) {
+      final canon = canonicalKey(k);
+      final dynamic effectiveVal =
+          guardedSnapshots.containsKey(canon) ? guardedSnapshots[canon] : v;
+      _states[k] = effectiveVal;
+      final bool isWasher = _isWasherKey(k, effectiveVal);
+      if (isWasher) {
+        _targetEndEpochs.remove(k);
+      } else if (effectiveVal is Map && effectiveVal['remain_time'] != null) {
+        _syncTargetEndEpoch(k, effectiveVal['remain_time'].toString());
+      }
+      if (k.startsWith('sensor.')) {
+        final rawKey = k.replaceFirst('sensor.', '');
+        _states[rawKey] = effectiveVal;
+        if (isWasher) {
+          _targetEndEpochs.remove(rawKey);
+        } else if (effectiveVal is Map && effectiveVal['remain_time'] != null) {
+          _syncTargetEndEpoch(rawKey, effectiveVal['remain_time'].toString());
+        }
+      }
+    });
+
+    guardedSnapshots.forEach((canon, snap) {
+      if (!_states.containsKey(canon)) {
+        final spaceName = canon.replaceAll('_', ' ');
+        _states[canon] = snap;
+        _states[spaceName] = snap;
+        _states['sensor.$canon'] = snap;
+        _states['sensor.$spaceName'] = snap;
+      }
+    });
+
+    final Set<String> liveCanons = _states.keys.map(canonicalKey).toSet();
+    _targetEndEpochs.removeWhere((k, _) => !liveCanons.contains(canonicalKey(k)));
+    _reconcileActiveBookingsWithFetchedStates();
+  }
+
+  /// Singleton reconciliation that runs on EVERY poll (even when CuciScreen is unmounted
+  /// after a tab switch) so a machine that started running or finished normally NEVER
+  /// lingers in _activeBookings and NEVER triggers a false rollback later.
+  void _reconcileActiveBookingsWithFetchedStates() {
+    if (_activeBookings.isEmpty) return;
+    final keys = _activeBookings.keys.toList();
+    for (final canon in keys) {
+      Map? entry;
+      final direct = _states[canon] ??
+          _states['sensor.$canon'] ??
+          _states[canon.replaceAll('_', ' ')];
+      if (direct is Map) {
+        entry = direct;
+      } else {
+        for (final k in _states.keys) {
+          if (canonicalKey(k) == canon && _states[k] is Map) {
+            entry = _states[k] as Map;
+            break;
+          }
+        }
+      }
+      if (entry == null) continue;
+
+      final bool isRunning = isEntryRunning(entry);
+      final bool isCompleted = entry['is_completed'] == true;
+      final bool waSent = entry['wa_sent'] == true;
+      final String releaseReason =
+          (entry['last_release_reason'] ?? '').toString().trim().toLowerCase();
+
+      if (isRunning ||
+          isCompleted ||
+          waSent ||
+          releaseReason == 'completed' ||
+          releaseReason == 'stopped' ||
+          releaseReason == 'manual_stop' ||
+          releaseReason == 'manual_finish' ||
+          releaseReason == 'replaced') {
+        _activeBookings.remove(canon);
+        clearBookingPriority(canon);
+      }
+    }
+  }
+
   Future<void> _fetch() async {
+    final int fetchEpoch = _mutationEpoch;
     try {
       final uri = Uri.parse(_baseUrl);
       final resp = await http.get(uri).timeout(const Duration(seconds: 5));
       if (resp.statusCode >= 200 && resp.statusCode < 300) {
         final Map<String, dynamic> data = _safeJsonDecode(resp.body, statusCode: resp.statusCode);
-        _states.clear();
-        data.forEach((k, v) {
-          _states[k] = v;
-          final bool isWasher = _isWasherKey(k, v);
-          if (isWasher) {
-            _targetEndEpochs.remove(k);
-          } else if (v is Map && v['remain_time'] != null) {
-            _syncTargetEndEpoch(k, v['remain_time'].toString());
-          }
-          if (k.startsWith('sensor.')) {
-            final rawKey = k.replaceFirst('sensor.', '');
-            _states[rawKey] = v;
-            if (isWasher) {
-              _targetEndEpochs.remove(rawKey);
-            } else if (v is Map && v['remain_time'] != null) {
-              _syncTargetEndEpoch(rawKey, v['remain_time'].toString());
-            }
-          }
-        });
+        _applyFetchedData(data, fetchEpoch: fetchEpoch);
         _lastFetchFailed = false;
+        _consecutiveFetchFailures = 0;
         _hasFetchedOnce = true;
         if (kDebugMode) {
           final active = data.entries
@@ -401,9 +819,11 @@ class MachineStatusService {
         }
       } else {
         _lastFetchFailed = true;
+        _consecutiveFetchFailures++;
       }
     } catch (e, stack) {
       _lastFetchFailed = true;
+      _consecutiveFetchFailures++;
       debugPrint('[MachineStatusService] _fetch error: $e\n$stack');
       BackendServicesManager.instance.ensureServicesRunning();
     } finally {
@@ -463,6 +883,7 @@ class MachineStatusService {
       final resp = await http.get(uri).timeout(const Duration(seconds: 8));
       if (resp.statusCode == 200) {
         final data = _safeJsonDecode(resp.body, statusCode: resp.statusCode);
+        _hasConnectivityChecked = true;
         _internetOk = data['internet'] == true;
         _thinqOk = data['thinq'] == true;
         _bardiOk = data['bardi'] == true;
@@ -473,6 +894,7 @@ class MachineStatusService {
       } else {
         _consecutiveConnectivityFailures++;
         if (_consecutiveConnectivityFailures >= 3) {
+          _hasConnectivityChecked = true;
           _internetOk = false;
           _thinqOk = false;
           _bardiOk = false;
@@ -485,6 +907,7 @@ class MachineStatusService {
       // Only set to false and trigger service recovery after 3 consecutive failures (30 seconds)
       // This completely prevents status pills flickering between green and red on minor latency!
       if (_consecutiveConnectivityFailures >= 3) {
+        _hasConnectivityChecked = true;
         _internetOk = false;
         _thinqOk = false;
         _bardiOk = false;
@@ -493,6 +916,65 @@ class MachineStatusService {
       }
     }
     _notifier.value++;
+  }
+
+  Map<String, dynamic>? _snapshotStateEntry(String machineName) {
+    return getMachineStateEntry(machineName);
+  }
+
+  void _restoreStateSnapshot(String machineName, Map<String, dynamic>? snap) {
+    final canon = canonicalKey(machineName);
+    final rawName = machineName.replaceFirst(RegExp(r'^sensor\.', caseSensitive: false), '');
+    final underscoreName = rawName.replaceAll(' ', '_');
+    final spaceName = rawName.replaceAll('_', ' ');
+    final keys = [
+      machineName,
+      underscoreName,
+      spaceName,
+      canon,
+      'sensor.$rawName',
+      'sensor.$underscoreName',
+      'sensor.$spaceName',
+      'sensor.$canon',
+    ];
+    if (snap == null) {
+      for (final k in keys) {
+        _states.remove(k);
+        _targetEndEpochs.remove(k);
+      }
+    } else {
+      for (final k in keys) {
+        _states[k] = Map<String, dynamic>.from(snap);
+      }
+      if (snap['remain_time'] != null && !_isWasherKey(machineName, snap)) {
+        final rem = snap['remain_time'].toString();
+        for (final k in [machineName, underscoreName, spaceName, canon]) {
+          _syncTargetEndEpoch(k, rem);
+        }
+      }
+    }
+    _notifier.value++;
+  }
+
+  static bool isSnapshotRunningLiveCycle(Map<String, dynamic>? snap) {
+    if (snap == null || !isEntryRunning(snap)) return false;
+    final rs = (snap['run_state'] ?? '').toString().trim().toLowerCase();
+    if (rs.contains('offline') || rs.contains('menit') || rs.contains('pause')) {
+      return false;
+    }
+    if (rs == 'detecting') return true;
+    final remStr = (snap['remain_time'] ?? '').toString().trim();
+    if (remStr.isEmpty || remStr == '--:--') return true;
+    final parts = remStr.split(':');
+    int? mins;
+    if (parts.length >= 2) {
+      final h = int.tryParse(parts[0].trim());
+      final m = int.tryParse(parts[1].trim());
+      if (h != null && m != null) mins = h * 60 + m;
+    } else {
+      mins = int.tryParse(remStr);
+    }
+    return mins == null || mins > 5;
   }
 
   /// v2: Start machine monitoring (no relay, monitoring-only)
@@ -506,14 +988,28 @@ class MachineStatusService {
     String source = 'customer',
     bool bypassCooldown = true,
   }) async {
+    final canon = canonicalKey(entityId);
+    final prevSnap = _snapshotStateEntry(entityId);
+    bool definiteServerRejection = false;
+    final bool isManualOrOffline = durationMinutes <= 0;
+    final bool preserveLiveRun = !isManualOrOffline && isSnapshotRunningLiveCycle(prevSnap);
     // Optimistic Update!
     updateMachineStatusOptimistic(
       entityId,
       status: 'unready',
       customerName: customerName ?? 'Pelanggan',
       customerPhone: customerPhone,
-      state: 'Ready',
-      runState: 'Idle',
+      state: isManualOrOffline
+          ? 'Running'
+          : (preserveLiveRun ? (prevSnap?['state']?.toString() ?? 'Running') : 'Ready'),
+      runState: isManualOrOffline
+          ? 'Running (Offline)'
+          : (preserveLiveRun ? (prevSnap?['run_state']?.toString() ?? 'Running') : 'Idle'),
+      remainTime: preserveLiveRun ? (prevSnap?['remain_time']?.toString()) : null,
+      waSent: false,
+      isCompleted: false,
+      orderId: orderId,
+      clearOrderId: orderId == null,
     );
     try {
       final uri = Uri.parse('$_dashboardUrl/api/machine/start');
@@ -531,58 +1027,139 @@ class MachineStatusService {
               'bypass_cooldown': bypassCooldown,
             }),
           )
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 25));
 
       final data = _safeJsonDecode(resp.body, statusCode: resp.statusCode);
 
       if (resp.statusCode == 200) {
         return {'success': true, 'message': data['message']};
-      } else if (resp.statusCode == 423) {
-        return {
-          'success': true,
-          'message': 'Machine active',
-        };
       } else {
-        return {'success': false, 'error': data['error'] ?? 'Unknown error'};
+        definiteServerRejection = true;
+        return {
+          'success': false,
+          'status_code': resp.statusCode,
+          'error': data['error'] ?? 'Unknown error',
+        };
       }
     } catch (e) {
-      return {'success': false, 'error': _formatFriendlyError(e)};
+      final timedOut = isTimeoutOrTransportError(e);
+      if (!timedOut) {
+        definiteServerRejection = true;
+      }
+      return {
+        'success': false,
+        'error': _formatFriendlyError(e),
+        'timed_out': timedOut,
+      };
+    } finally {
+      _optimisticGuardUntil.remove(canon);
+      if (definiteServerRejection) {
+        _restoreStateSnapshot(entityId, prevSnap);
+        if (_hasFetchedOnce || _timer != null) {
+          try {
+            await _fetch();
+          } catch (_) {}
+        }
+      } else if (_hasFetchedOnce || _timer != null) {
+        unawaited(_fetch());
+      }
     }
   }
 
   /// v2: Stop machine monitoring
+  /// When [onlyIfBooking] is true, the backend rejects with HTTP 409 if the physical
+  /// washer already started running, and local optimistic clear is deferred until HTTP 200.
   Future<Map<String, dynamic>> stopMachineMonitoring({
     required String entityId,
     String source = 'admin',
+    bool onlyIfBooking = false,
   }) async {
-    // Optimistic Update!
-    updateMachineStatusOptimistic(
-      entityId,
-      status: 'ready',
-      customerName: '',
-      customerPhone: '',
-      state: 'Ready',
-      runState: 'Idle',
-    );
+    final canon = canonicalKey(entityId);
+    final prevSnap = _snapshotStateEntry(entityId);
+    bool definiteServerRejection = false;
+    if (!onlyIfBooking) {
+      // Clear active booking tracking BEFORE clearing status so _checkExpiredBookings
+      // never treats a deliberate stop as an expired booking!
+      clearActiveBooking(entityId);
+      clearBookingPriority(entityId);
+      // Optimistic Update!
+      updateMachineStatusOptimistic(
+        entityId,
+        status: 'ready',
+        customerName: '',
+        customerPhone: '',
+        state: 'Ready',
+        runState: 'Idle',
+        waSent: false,
+        isCompleted: false,
+        clearOrderId: true,
+        remainTime: '--:--',
+      );
+    }
     try {
       final uri = Uri.parse('$_dashboardUrl/api/machine/stop');
+      final payload = <String, dynamic>{
+        'entity_id': entityId,
+        'source': source,
+      };
+      if (onlyIfBooking) {
+        payload['only_if_booking'] = true;
+      }
       final resp = await http
           .post(
             uri,
             headers: {'Content-Type': 'application/json'},
-            body: json.encode({'entity_id': entityId, 'source': source}),
+            body: json.encode(payload),
           )
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 20));
 
       final data = _safeJsonDecode(resp.body, statusCode: resp.statusCode);
 
       if (resp.statusCode == 200) {
+        if (onlyIfBooking) {
+          clearActiveBooking(entityId);
+          clearBookingPriority(entityId);
+          updateMachineStatusOptimistic(
+            entityId,
+            status: 'ready',
+            customerName: '',
+            customerPhone: '',
+            state: 'Ready',
+            runState: 'Idle',
+            waSent: false,
+            isCompleted: false,
+            clearOrderId: true,
+            remainTime: '--:--',
+            guardOptimistic: false,
+          );
+        }
         return {'success': true, 'message': data['message']};
       } else {
-        return {'success': false, 'error': data['error'] ?? 'Unknown error'};
+        definiteServerRejection = true;
+        return {
+          'success': false,
+          'status_code': resp.statusCode,
+          'already_running': data['already_running'] == true,
+          'error': data['error'] ?? 'Unknown error',
+        };
       }
     } catch (e) {
+      definiteServerRejection = true;
       return {'success': false, 'error': _formatFriendlyError(e)};
+    } finally {
+      _optimisticGuardUntil.remove(canon);
+      if (definiteServerRejection) {
+        if (!onlyIfBooking) {
+          _restoreStateSnapshot(entityId, prevSnap);
+        }
+        if (_hasFetchedOnce || _timer != null) {
+          try {
+            await _fetch();
+          } catch (_) {}
+        }
+      } else if (_hasFetchedOnce || _timer != null) {
+        unawaited(_fetch());
+      }
     }
   }
 
@@ -625,7 +1202,15 @@ class MachineStatusService {
     required bool sendWa,
     String? waMessage,
     String? customerPhone,
+    bool forceSendWa = false,
   }) async {
+    final canon = canonicalKey(entityId);
+    final prevSnap = _snapshotStateEntry(entityId);
+    bool definiteServerRejection = false;
+    // Clear active booking tracking BEFORE clearing status so _checkExpiredBookings
+    // never cancels usage history for a manually finished machine!
+    clearActiveBooking(entityId);
+    clearBookingPriority(entityId);
     // Optimistic Update!
     updateMachineStatusOptimistic(
       entityId,
@@ -634,6 +1219,10 @@ class MachineStatusService {
       customerPhone: '',
       state: 'Ready',
       runState: 'Idle',
+      waSent: false,
+      isCompleted: false,
+      clearOrderId: true,
+      remainTime: '--:--',
     );
     try {
       final uri = Uri.parse('$_dashboardUrl/api/machine/finish');
@@ -646,18 +1235,33 @@ class MachineStatusService {
               'send_wa': sendWa,
               'wa_message': waMessage,
               'customer_phone': customerPhone,
+              'force_send_wa': forceSendWa,
             }),
           )
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 20));
 
       final data = _safeJsonDecode(resp.body, statusCode: resp.statusCode);
       if (resp.statusCode == 200) {
         return {'success': true, 'message': data['message']};
       } else {
+        definiteServerRejection = true;
         return {'success': false, 'error': data['error'] ?? 'Unknown error'};
       }
     } catch (e) {
+      definiteServerRejection = true;
       return {'success': false, 'error': _formatFriendlyError(e)};
+    } finally {
+      _optimisticGuardUntil.remove(canon);
+      if (definiteServerRejection) {
+        _restoreStateSnapshot(entityId, prevSnap);
+        if (_hasFetchedOnce || _timer != null) {
+          try {
+            await _fetch();
+          } catch (_) {}
+        }
+      } else if (_hasFetchedOnce || _timer != null) {
+        unawaited(_fetch());
+      }
     }
   }
 
@@ -666,44 +1270,96 @@ class MachineStatusService {
     required String entityId,
     required String newCustomerName,
     String? newCustomerPhone,
+    int? newOrderId,
     required bool sendWaToPrevious,
     String? waMessage,
     String? previousCustomerPhone,
+    bool forceSendWa = false,
+    int? durationMinutes,
   }) async {
-    // Optimistic Update!
+    final canon = canonicalKey(entityId);
+    final prevSnap = _snapshotStateEntry(entityId);
+    bool definiteServerRejection = false;
+    final bool isManualOrOffline = durationMinutes != null && durationMinutes <= 0;
+    final bool preserveLiveRun = !isManualOrOffline && isSnapshotRunningLiveCycle(prevSnap);
+    // Keep existing activeBookings/priority intact until HTTP 200 confirms the replace
+    // so a rejected/failed replace never destroys the previous customer's booking metadata.
     updateMachineStatusOptimistic(
       entityId,
       status: 'unready',
       customerName: newCustomerName,
       customerPhone: newCustomerPhone,
-      state: 'Ready',
-      runState: 'Idle',
+      state: isManualOrOffline
+          ? 'Running'
+          : (preserveLiveRun ? (prevSnap?['state']?.toString() ?? 'Running') : 'Ready'),
+      runState: isManualOrOffline
+          ? 'Running (Offline)'
+          : (preserveLiveRun ? (prevSnap?['run_state']?.toString() ?? 'Running') : 'Idle'),
+      waSent: false,
+      isCompleted: false,
+      orderId: newOrderId,
+      clearOrderId: newOrderId == null,
+      remainTime: preserveLiveRun ? (prevSnap?['remain_time']?.toString() ?? '--:--') : '--:--',
     );
     try {
       final uri = Uri.parse('$_dashboardUrl/api/machine/replace');
+      final Map<String, dynamic> payload = {
+        'entity_id': entityId,
+        'new_customer_name': newCustomerName,
+        'new_customer_phone': newCustomerPhone,
+        'order_id': newOrderId,
+        'new_order_id': newOrderId,
+        'previous_customer_phone': previousCustomerPhone,
+        'send_wa_to_previous': sendWaToPrevious,
+        'wa_message': waMessage,
+        'force_send_wa': forceSendWa,
+      };
+      if (durationMinutes != null) {
+        payload['duration'] = durationMinutes;
+      }
       final resp = await http
           .post(
             uri,
             headers: {'Content-Type': 'application/json'},
-            body: json.encode({
-              'entity_id': entityId,
-              'new_customer_name': newCustomerName,
-              'new_customer_phone': newCustomerPhone,
-              'previous_customer_phone': previousCustomerPhone,
-              'send_wa_to_previous': sendWaToPrevious,
-              'wa_message': waMessage,
-            }),
+            body: json.encode(payload),
           )
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 25));
 
       final data = _safeJsonDecode(resp.body, statusCode: resp.statusCode);
       if (resp.statusCode == 200) {
+        clearActiveBooking(entityId);
+        clearBookingPriority(entityId);
         return {'success': true, 'message': data['message']};
       } else {
-        return {'success': false, 'error': data['error'] ?? 'Unknown error'};
+        definiteServerRejection = true;
+        return {
+          'success': false,
+          'status_code': resp.statusCode,
+          'error': data['error'] ?? 'Unknown error',
+        };
       }
     } catch (e) {
-      return {'success': false, 'error': _formatFriendlyError(e)};
+      final timedOut = isTimeoutOrTransportError(e);
+      if (!timedOut) {
+        definiteServerRejection = true;
+      }
+      return {
+        'success': false,
+        'error': _formatFriendlyError(e),
+        'timed_out': timedOut,
+      };
+    } finally {
+      _optimisticGuardUntil.remove(canon);
+      if (definiteServerRejection) {
+        _restoreStateSnapshot(entityId, prevSnap);
+        if (_hasFetchedOnce || _timer != null) {
+          try {
+            await _fetch();
+          } catch (_) {}
+        }
+      } else if (_hasFetchedOnce || _timer != null) {
+        unawaited(_fetch());
+      }
     }
   }
 
@@ -725,9 +1381,15 @@ class MachineStatusService {
           )
           .timeout(const Duration(seconds: 15));
 
-      return _safeJsonDecode(resp.body, statusCode: resp.statusCode);
+      final decoded = _safeJsonDecode(resp.body, statusCode: resp.statusCode);
+      decoded['reached_backend'] = true;
+      return decoded;
     } catch (e) {
-      return {'success': false, 'error': _formatFriendlyError(e)};
+      return {
+        'success': false,
+        'reached_backend': false,
+        'error': _formatFriendlyError(e),
+      };
     }
   }
 
@@ -902,9 +1564,15 @@ class MachineStatusService {
           )
           .timeout(const Duration(seconds: 8));
 
-      return _safeJsonDecode(resp.body, statusCode: resp.statusCode);
+      final decoded = _safeJsonDecode(resp.body, statusCode: resp.statusCode);
+      decoded['reached_backend'] = true;
+      return decoded;
     } catch (e) {
-      return {'success': false, 'error': _formatFriendlyError(e)};
+      return {
+        'success': false,
+        'reached_backend': false,
+        'error': _formatFriendlyError(e),
+      };
     }
   }
 
@@ -985,6 +1653,11 @@ class MachineStatusService {
     int? paidAmount,
     bool? isPaid,
     int? assignedMachineId,
+    int? cashReceived,
+    int? changeAmount,
+    int? customerId,
+    String? clientOrderId,
+    String? qrisId,
   }) async {
     try {
       final uri = Uri.parse('$_dashboardUrl/api/orders/create');
@@ -993,6 +1666,7 @@ class MachineStatusService {
             uri,
             headers: {'Content-Type': 'application/json'},
             body: json.encode({
+              'customer_id': customerId,
               'customer_name': customerName,
               'customer_phone': customerPhone ?? '',
               'items': items,
@@ -1001,6 +1675,10 @@ class MachineStatusService {
               'paid_amount': paidAmount,
               'is_paid': isPaid,
               'assigned_machine_id': assignedMachineId,
+              'cash_received': cashReceived ?? 0,
+              'change_amount': changeAmount ?? 0,
+              if (clientOrderId != null && clientOrderId.isNotEmpty) 'client_order_id': clientOrderId,
+              if (qrisId != null && qrisId.isNotEmpty) 'qris_id': qrisId,
             }),
           )
           .timeout(const Duration(seconds: 10));
@@ -1047,6 +1725,7 @@ class MachineStatusService {
     required String name,
     required int amount,
     String? date,
+    String? clientExpenseId,
   }) async {
     try {
       final uri = Uri.parse('$_dashboardUrl/api/expenses/create');
@@ -1058,13 +1737,21 @@ class MachineStatusService {
               'name': name,
               'amount': amount,
               'date': date,
+              if (clientExpenseId != null && clientExpenseId.isNotEmpty)
+                'client_expense_id': clientExpenseId,
             }),
           )
           .timeout(const Duration(seconds: 8));
 
-      return _safeJsonDecode(resp.body, statusCode: resp.statusCode);
+      final decoded = _safeJsonDecode(resp.body, statusCode: resp.statusCode);
+      decoded['reached_backend'] = true;
+      return decoded;
     } catch (e) {
-      return {'success': false, 'error': _formatFriendlyError(e)};
+      return {
+        'success': false,
+        'reached_backend': false,
+        'error': _formatFriendlyError(e),
+      };
     }
   }
 

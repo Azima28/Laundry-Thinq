@@ -4,15 +4,19 @@ echo       SMART LAUNDRY POS - ALL-IN-ONE INSTALLER BUILDER
 echo ================================================================
 echo.
 
-echo [1/3] Compiling Python Backend (main.py -> main.exe)...
-pyinstaller --onefile --noconsole --name main main.py >nul 2>&1
-if exist "dist\main.exe" (
-    copy /y "dist\main.exe" "main.exe" >nul
-) else (
-    echo [ERROR] Gagal mengompilasi Python backend!
+echo [1/3] Compiling Unified Rust Backend (backend_rust -> dist\main.exe)...
+pushd backend_rust
+cargo +stable-x86_64-pc-windows-msvc build --release
+if %ERRORLEVEL% NEQ 0 (
+    popd
+    echo [ERROR] Gagal mengompilasi Rust backend!
     pause
-    exit /b 1
+    exit /b %ERRORLEVEL%
 )
+popd
+if not exist "dist" mkdir "dist"
+copy /y "backend_rust\target\release\main.exe" "dist\main.exe" >nul
+copy /y "dist\main.exe" "main.exe" >nul
 echo.
 
 echo [2/3] Building Flutter Desktop Windows (Release Mode)...

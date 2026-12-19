@@ -87,22 +87,30 @@ class TransactionRepository {
   }
 
   Future<bool> decreaseStock(int id, int quantity) async {
+    if (quantity <= 0) return true;
     try {
-      final transaction = await getTransaction(id);
-      if (transaction == null || transaction.isUnlimitedStock) {
-        return true;
-      }
+      final db = await _databaseHelper.database;
+      return await db.transaction((txn) async {
+        final rows = await txn.query(
+          'transactions',
+          columns: ['stock', 'is_unlimited_stock'],
+          where: 'id = ?',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (rows.isEmpty) return true;
+        final isUnlimited = (rows.first['is_unlimited_stock'] as num?)?.toInt() == 1;
+        if (isUnlimited) return true;
 
-      final currentStock = transaction.stock ?? 0;
-      if (currentStock < quantity) {
-        return false;
-      }
+        final currentStock = (rows.first['stock'] as num?)?.toInt() ?? 0;
+        if (currentStock < quantity) return false;
 
-      final updatedTransaction = transaction.copyWith(
-        stock: currentStock - quantity,
-      );
-
-      return await updateTransaction(updatedTransaction);
+        final updated = await txn.rawUpdate(
+          'UPDATE transactions SET stock = MAX(0, COALESCE(stock, 0) - ?) WHERE id = ?',
+          [quantity, id],
+        );
+        return updated > 0;
+      });
     } catch (e) {
       print('Error decreasing stock: $e');
       return false;
@@ -117,35 +125,46 @@ class TransactionRepository {
     String? notes,
     String? type = 'restock',
   }) async {
+    if (quantity <= 0) return false;
     try {
-      final transaction = await getTransaction(id);
-      final int previousStock = transaction?.stock ?? 0;
-      final int newStock = previousStock + quantity;
-      final String itemName = transaction?.nama ?? 'Barang #$id';
-
       final db = await _databaseHelper.database;
-      final rowsAffected = await db.rawUpdate(
-        'UPDATE transactions SET stock = stock + ? WHERE id = ?',
-        [quantity, id],
-      );
+      return await db.transaction((txn) async {
+        final rows = await txn.query(
+          'transactions',
+          columns: ['nama', 'stock'],
+          where: 'id = ?',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (rows.isEmpty) return false;
 
-      if (rowsAffected > 0) {
-        final now = DateTime.now().toIso8601String();
-        await _databaseHelper.insertStockLog({
-          'item_id': id,
-          'item_name': itemName,
-          'previous_stock': previousStock,
-          'added_amount': quantity,
-          'new_stock': newStock,
-          'user_id': userId,
-          'user_name': userName ?? (userId != null ? 'Kasir #$userId' : 'Kasir / Staff'),
-          'type': type ?? 'restock',
-          'notes': notes ?? 'Restock Manual Inventaris',
-          'created_at': now,
-        });
-        return true;
-      }
-      return false;
+        final int previousStock = (rows.first['stock'] as num?)?.toInt() ?? 0;
+        final int newStock = previousStock + quantity;
+        final String itemName = rows.first['nama']?.toString() ?? 'Barang #$id';
+
+        final rowsAffected = await txn.rawUpdate(
+          'UPDATE transactions SET stock = COALESCE(stock, 0) + ? WHERE id = ?',
+          [quantity, id],
+        );
+
+        if (rowsAffected > 0) {
+          final now = DateTime.now().toIso8601String();
+          await txn.insert('stock_logs', {
+            'item_id': id,
+            'item_name': itemName,
+            'previous_stock': previousStock,
+            'added_amount': quantity,
+            'new_stock': newStock,
+            'user_id': userId,
+            'user_name': userName ?? (userId != null ? 'Kasir #$userId' : 'Kasir / Staff'),
+            'type': type ?? 'restock',
+            'notes': notes ?? 'Restock Manual Inventaris',
+            'created_at': now,
+          });
+          return true;
+        }
+        return false;
+      });
     } catch (e) {
       print('Error increasing stock: $e');
       return false;

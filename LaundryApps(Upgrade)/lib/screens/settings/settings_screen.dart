@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../services/machine_status_service.dart';
 import '../../transactions/user_repository.dart';
+import '../../utils/globals.dart';
+import '../../utils/revenue_lock_manager.dart';
 import '../../utils/style_constants.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -23,9 +25,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void initState() {
     super.initState();
     _checkAdminAccess();
+    RevenueLockManager.instance.isLockEnabledNotifier.addListener(_onLockSettingChanged);
+    _machineStatus.updates.addListener(_onMachineStatusChanged);
+  }
+
+  @override
+  void dispose() {
+    _machineStatus.updates.removeListener(_onMachineStatusChanged);
+    RevenueLockManager.instance.isLockEnabledNotifier.removeListener(_onLockSettingChanged);
+    super.dispose();
+  }
+
+  void _onLockSettingChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _onMachineStatusChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _toggleRevenueLock(bool nextValue) async {
+    if (!_isAdmin) {
+      final verified = await RevenueLockManager.instance.verifyAdminForSetting(
+        context,
+        title: nextValue ? 'Aktifkan Kunci Nominal' : 'Nonaktifkan Kunci Nominal',
+        description: nextValue
+            ? 'Masukkan password Admin untuk mengaktifkan kembali kunci total nominal & pendapatan bagi kasir:'
+            : 'Masukkan password Admin untuk menonaktifkan kunci total nominal agar semua nominal tampil terbuka tanpa password:',
+      );
+      if (!verified) return;
+    }
+    await RevenueLockManager.instance.setLockEnabled(nextValue);
+    if (mounted) {
+      setState(() {});
+      Globals.showSuccessSnackBar(
+        nextValue
+            ? 'Kunci total nominal diaktifkan — nominal total dikunci untuk kasir.'
+            : 'Kunci total nominal dinonaktifkan — semua nominal tampil terbuka tanpa dikunci.',
+      );
+    }
   }
 
   Future<void> _checkAdminAccess() async {
+    await RevenueLockManager.instance.loadLockSetting();
     final prefs = await SharedPreferences.getInstance();
     final userId = prefs.getInt('user_id');
     if (userId != null) {
@@ -127,7 +169,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ]),
                 const SizedBox(height: 28),
 
-                // 4. Section 3: Layanan & Database Sistem
+                // 4. Section 3: Keamanan & Privasi Nominal
+                _buildSectionHeader(
+                  title: 'Keamanan & Privasi Total Nominal',
+                  subtitle: 'Atur apakah total pendapatan, omzet, pengeluaran & laba dikunci password admin',
+                  icon: Icons.lock_person_rounded,
+                  iconColor: const Color(0xFF7C3AED),
+                ),
+                const SizedBox(height: 12),
+                _buildRevenueLockToggleCard(),
+                const SizedBox(height: 28),
+
+                // 5. Section 4: Layanan & Database Sistem
                 _buildSectionHeader(
                   title: 'Layanan, Database & Pemeliharaan',
                   subtitle: 'Konfigurasi tarif harga, manajemen cadangan database, dan info aplikasi',
@@ -313,6 +366,99 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ],
         ),
       ],
+    );
+  }
+
+  Widget _buildRevenueLockToggleCard() {
+    final bool lockEnabled = RevenueLockManager.instance.isLockEnabled;
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: lockEnabled ? const Color(0xFFDDD6FE) : const Color(0xFFE2E8F0),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF7C3AED).withValues(alpha: 0.04),
+            blurRadius: 8,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(11),
+            decoration: BoxDecoration(
+              color: (lockEnabled ? const Color(0xFF7C3AED) : const Color(0xFF10B981))
+                  .withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(
+              lockEnabled ? Icons.lock_rounded : Icons.lock_open_rounded,
+              color: lockEnabled ? const Color(0xFF7C3AED) : const Color(0xFF059669),
+              size: 22,
+            ),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Text(
+                      'Kunci Total Nominal & Pendapatan',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 14.5,
+                        color: Color(0xFF0F172A),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                      decoration: BoxDecoration(
+                        color: (lockEnabled ? const Color(0xFF7C3AED) : const Color(0xFF10B981))
+                            .withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        lockEnabled ? 'Aktif (Dikunci)' : 'Nonaktif (Terbuka)',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w800,
+                          color: lockEnabled ? const Color(0xFF6D28D9) : const Color(0xFF047857),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  lockEnabled
+                      ? 'Aktif: Total kas masuk, omzet, pengeluaran, laba bersih & belanja pelanggan disembunyikan (Rp ••••••) untuk kasir sampai dibuka dengan password Admin.'
+                      : 'Nonaktif: Semua total nominal & pendapatan langsung ditampilkan secara terbuka tanpa perlu memasukkan password Admin.',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: Color(0xFF64748B),
+                    height: 1.35,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 14),
+          Switch(
+            value: lockEnabled,
+            activeThumbColor: const Color(0xFF7C3AED),
+            activeTrackColor: const Color(0xFFDDD6FE),
+            onChanged: _toggleRevenueLock,
+          ),
+        ],
+      ),
     );
   }
 
